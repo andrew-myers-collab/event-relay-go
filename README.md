@@ -48,55 +48,51 @@ go run ./cmd/relay -addr :8080 -data ./data -config targets.json
 
 ## Sample output
 
-Parts 1 to 5 below are real output of `go run ./cmd/demo` from a GitHub Actions run (Linux) of the first
-release. Retry timing and the order of deliveries change from run to run, because the receiver fails at
-random. Two things changed since that capture: `/metrics` now also prints `relay_events_unrouted_total 0`
-and the `_sum` and `_count` lines of the latency histogram, and the demo continues with parts 6 to 12
-(config file, routing, signatures, circuit breaker, admin endpoints, histogram). The machine that built
-those features cannot run `go run`, so no output of parts 6 to 12 is pasted here. The CI job uploads the
-full demo output as an artifact (`demo-output-*`).
+Real output of `go run ./cmd/demo` (parts 1 to 12) from a GitHub Actions run on Linux. Retry timing, the order of
+deliveries and latency values change from run to run, because the receiver fails at random. The code runs and
+is tested only in GitHub Actions, on Linux and Windows. The CI job uploads the full demo output as an artifact.
 
 ```text
 == fake receiver fails 40% of requests with 503 and rejects DEMO-BAD-SKU with 422
 == 1. post synthetic shipment events (the first one twice)
 POST /events DEMO-SHP-1001  -> 202 {"duplicate":false,"event_id":"3a76ce30c8ae6abc3a0c0c3cabc8a57e","targets":2}
-  retry     DEMO-SHP-1001  -> wms      attempt 1 failed (HTTP 503), next in 45ms
-  delivered DEMO-SHP-1001  -> billing  attempt 1
+  retry     DEMO-SHP-1001  -> billing  attempt 1 failed (HTTP 503), next in 42ms
+  delivered DEMO-SHP-1001  -> wms      attempt 1
 POST /events DEMO-SHP-1002  -> 202 {"duplicate":false,"event_id":"c3e79071034708c2362e455299ca9db7","targets":2}
-  retry     DEMO-SHP-1002  -> wms      attempt 1 failed (HTTP 503), next in 32ms
-  delivered DEMO-SHP-1002  -> billing  attempt 1
+  delivered DEMO-SHP-1002  -> wms      attempt 1
+  retry     DEMO-SHP-1002  -> billing  attempt 1 failed (HTTP 503), next in 28ms
 POST /events DEMO-SHP-1003  -> 202 {"duplicate":false,"event_id":"eb1cff3c1e5e362f5dd02aa47509ca2d","targets":2}
-  retry     DEMO-SHP-1003  -> wms      attempt 1 failed (HTTP 503), next in 48ms
-  delivered DEMO-SHP-1003  -> billing  attempt 1
+  delivered DEMO-SHP-1003  -> wms      attempt 1
+  retry     DEMO-SHP-1003  -> billing  attempt 1 failed (HTTP 503), next in 29ms
 POST /events DEMO-SHP-1004  -> 202 {"duplicate":false,"event_id":"386ae5497c193639e222b053bb4cdfe7","targets":2}
-  retry     DEMO-SHP-1004  -> wms      attempt 1 failed (HTTP 503), next in 41ms
-  DEAD      DEMO-SHP-1004  -> billing  after 1 attempt(s): HTTP 422 (not retryable)
+  DEAD      DEMO-SHP-1004  -> wms      after 1 attempt(s): HTTP 422 (not retryable)
+  retry     DEMO-SHP-1004  -> billing  attempt 1 failed (HTTP 503), next in 49ms
 POST /events DEMO-SHP-1005  -> 202 {"duplicate":false,"event_id":"b57c21f9260ebf4169996bfec4490a44","targets":2}
-  retry     DEMO-SHP-1005  -> wms      attempt 1 failed (HTTP 503), next in 36ms
-  delivered DEMO-SHP-1005  -> billing  attempt 1
+  delivered DEMO-SHP-1005  -> wms      attempt 1
+  retry     DEMO-SHP-1005  -> billing  attempt 1 failed (HTTP 503), next in 27ms
 POST /events DEMO-SHP-1006  -> 202 {"duplicate":false,"event_id":"93f1d78443a771b06589d9394721e73f","targets":2}
 POST /events DEMO-SHP-1001  -> 200 {"duplicate":true,"event_id":"3a76ce30c8ae6abc3a0c0c3cabc8a57e","targets":2}
 == 2. relay delivers to targets wms and billing
-  retry     DEMO-SHP-1006  -> wms      attempt 1 failed (HTTP 503), next in 27ms
-  retry     DEMO-SHP-1006  -> billing  attempt 1 failed (HTTP 503), next in 32ms
-  delivered DEMO-SHP-1005  -> wms      attempt 2
-  delivered DEMO-SHP-1002  -> wms      attempt 2
-  retry     DEMO-SHP-1006  -> wms      attempt 2 failed (HTTP 503), next in 77ms
-  retry     DEMO-SHP-1006  -> billing  attempt 2 failed (HTTP 503), next in 87ms
-  delivered DEMO-SHP-1001  -> wms      attempt 2
-  DEAD      DEMO-SHP-1004  -> wms      after 2 attempt(s): HTTP 422 (not retryable)
-  delivered DEMO-SHP-1003  -> wms      attempt 2
-  delivered DEMO-SHP-1006  -> wms      attempt 3
-  delivered DEMO-SHP-1006  -> billing  attempt 3
+  retry     DEMO-SHP-1006  -> wms      attempt 1 failed (HTTP 503), next in 39ms
+  retry     DEMO-SHP-1006  -> billing  attempt 1 failed (HTTP 503), next in 41ms
+  delivered DEMO-SHP-1005  -> billing  attempt 2
+  retry     DEMO-SHP-1003  -> billing  attempt 2 failed (HTTP 503), next in 92ms
+  delivered DEMO-SHP-1001  -> billing  attempt 2
+  retry     DEMO-SHP-1002  -> billing  attempt 2 failed (HTTP 503), next in 92ms
+  delivered DEMO-SHP-1006  -> wms      attempt 2
+  DEAD      DEMO-SHP-1004  -> billing  after 2 attempt(s): HTTP 422 (not retryable)
+  delivered DEMO-SHP-1006  -> billing  attempt 2
+  delivered DEMO-SHP-1002  -> billing  attempt 3
+  delivered DEMO-SHP-1003  -> billing  attempt 3
 == delivered 10, retries 9, dead letters 2
 == 3. dead-letter store
 dead DEMO-SHP-1004 -> billing: HTTP 422 (not retryable)
 dead DEMO-SHP-1004 -> wms: HTTP 422 (not retryable)
 == 4. fix the receiver (accept the SKU) and replay the dead letters
 POST /dead/replay -> 200 {"replayed":2}
-  retry     DEMO-SHP-1004  -> billing  attempt 1 failed (HTTP 503), next in 45ms
-  delivered DEMO-SHP-1004  -> wms      attempt 1
-  delivered DEMO-SHP-1004  -> billing  attempt 2
+  delivered DEMO-SHP-1004  -> billing  attempt 1
+  retry     DEMO-SHP-1004  -> wms      attempt 1 failed (HTTP 503), next in 45ms
+  delivered DEMO-SHP-1004  -> wms      attempt 2
 == 5. /metrics
 relay_events_received_total 6
 relay_events_duplicate_total 1
@@ -105,11 +101,75 @@ relay_deliveries_succeeded_total 12
 relay_delivery_retries_total 10
 relay_dead_lettered_total 2
 relay_replayed_total 2
+relay_events_unrouted_total 0
 relay_recovered_on_start 0
 relay_queue_pending 0
 relay_queue_dead 0
+relay_delivery_latency_seconds_sum{target="billing"} 0.003096
+relay_delivery_latency_seconds_count{target="billing"} 15
+relay_delivery_latency_seconds_sum{target="wms"} 0.001462
+relay_delivery_latency_seconds_count{target="wms"} 9
 == receiver saw 24 requests: 10 outages, 2 rejects, 12 unique deliveries, 0 duplicates
 == OK: all 6 shipment events reached both targets; the duplicate post was dropped
+== 6. second relay, with 4 targets read from a JSON config file
+  wms      types=[shipment.*] signed=true max_concurrent=2 rate=0/s breaker_after=0
+  billing  types=[shipment.shipped] signed=false max_concurrent=0 rate=0/s breaker_after=0
+  audit    types=[] signed=false max_concurrent=0 rate=20/s breaker_after=0
+  legacy   types=[] signed=false max_concurrent=1 rate=0/s breaker_after=3
+== 7. post the six shipment events and one inventory event; routing picks the targets
+POST /events DEMO-SHP-1001  shipment.created   -> 202, routed to 3 target(s)
+POST /events DEMO-SHP-1002  shipment.created   -> 202, routed to 3 target(s)
+POST /events DEMO-SHP-1003  shipment.packed    -> 202, routed to 3 target(s)
+  BREAKER   target legacy open after 3 failures in a row; calls pause for 400ms
+POST /events DEMO-SHP-1004  shipment.created   -> 202, routed to 3 target(s)
+  DEAD      DEMO-SHP-1004  -> wms      after 1 attempt(s): HTTP 422 (not retryable)
+POST /events DEMO-SHP-1005  shipment.shipped   -> 202, routed to 4 target(s)
+POST /events DEMO-SHP-1006  shipment.shipped   -> 202, routed to 4 target(s)
+POST /events DEMO-INV-2001  inventory.adjusted -> 202, routed to 2 target(s)
+== 8. receiver B is down: the circuit breaker for target legacy opens and holds its calls
+legacy breaker is open after 3 failed calls
+calls to legacy in the next 100ms of the 400ms cooldown: 0
+== 9. admin endpoints: jobs for target legacy that wait for the breaker
+GET /admin/events?state=pending&target=legacy -> 7 job(s)
+  pending 3a76ce30c8ae6abc3a0c0c3cabc8a57e__legacy attempts=1 last_error="HTTP 503"
+  pending c3e79071034708c2362e455299ca9db7__legacy attempts=1 last_error="HTTP 503"
+  pending eb1cff3c1e5e362f5dd02aa47509ca2d__legacy attempts=1 last_error="HTTP 503"
+  pending 386ae5497c193639e222b053bb4cdfe7__legacy attempts=0 last_error=""
+  pending b57c21f9260ebf4169996bfec4490a44__legacy attempts=0 last_error=""
+  pending 93f1d78443a771b06589d9394721e73f__legacy attempts=0 last_error=""
+  pending 66aa669aa5c069abbca8f9720919632f__legacy attempts=0 last_error=""
+GET /admin/events/3a76ce30c8ae6abc3a0c0c3cabc8a57e__legacy
+  state=pending payload={"carrier":"DEMO-CARRIER-A","customer":"Acme Distribution","event_id":"DEMO-SHP-1001","event_type":"shipment.created","lines":[{"qty":12,"sku":"DEMO-1001"}],"warehouse":"WH-DEMO-01"}
+== 10. receiver B recovers: the breaker sends one probe, closes, and the held jobs go out
+  DEAD      DEMO-SHP-1004  -> audit    after 1 attempt(s): HTTP 422 (not retryable)
+== 11. admin endpoints: dead jobs and target status
+GET /admin/events?state=dead -> 2 job(s)
+  dead 386ae5497c193639e222b053bb4cdfe7__audit: HTTP 422 (not retryable)
+  dead 386ae5497c193639e222b053bb4cdfe7__wms: HTTP 422 (not retryable)
+  target audit    breaker=off       opens=0 in_flight=0
+  target billing  breaker=off       opens=0 in_flight=0
+  target legacy   breaker=closed    opens=1 in_flight=0
+  target wms      breaker=off       opens=0 in_flight=0
+== 12. /metrics: latency histogram for target wms, and breaker lines
+relay_breaker_state{target="legacy"} 0
+relay_breaker_opens_total{target="legacy"} 1
+relay_delivery_latency_seconds_bucket{target="wms",le="0.005"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.01"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.025"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.05"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.1"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.25"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.5"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="1"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="2.5"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="5"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="10"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="+Inf"} 6
+relay_delivery_latency_seconds_sum{target="wms"} 0.001085
+relay_delivery_latency_seconds_count{target="wms"} 6
+== receiver A: 15 requests, 13 unique deliveries, 6 signed requests verified, 0 bad signatures
+== receiver B: 10 requests, 3 outages, 7 unique deliveries
+== OK: routing, signatures, limits, breaker and admin endpoints worked as expected
 ```
 
 The demo does this, in order:
@@ -249,12 +309,12 @@ the response body (up to 64 KiB is read). Attempts that shutdown aborts are not 
 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, and `+Inf`.
 
 ```
-relay_delivery_latency_seconds_bucket{target="wms",le="0.05"} 41
-relay_delivery_latency_seconds_sum{target="wms"} 1.482000
-relay_delivery_latency_seconds_count{target="wms"} 47
+relay_delivery_latency_seconds_bucket{target="wms",le="0.05"} 6
+relay_delivery_latency_seconds_sum{target="wms"} 0.001085
+relay_delivery_latency_seconds_count{target="wms"} 6
 ```
 
-(Shape only. These numbers are an example, not output of a run.)
+These lines come from the demo output above (the other buckets are left out).
 
 ## Design notes
 
