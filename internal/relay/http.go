@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -13,16 +14,22 @@ const maxBody = 1 << 20
 
 // Handler returns the HTTP API:
 //
-//	POST /events        store an event (key from Idempotency-Key header or "event_id")
-//	GET  /dead          list dead-letter jobs
-//	POST /dead/replay   replay {"ids":[...]} or all dead jobs when the body is empty
-//	GET  /metrics       Prometheus text format
-//	GET  /healthz       200 when running, 503 while shutting down
+//	POST /events             store an event (key from Idempotency-Key header or "event_id")
+//	GET  /dead               list dead-letter jobs
+//	POST /dead/replay        replay {"ids":[...]} or all dead jobs when the body is empty
+//	GET  /admin/events       list pending and dead jobs (?state=pending|dead|all&target=&limit=)
+//	GET  /admin/events/{id}  show one job, or all jobs of one event, with payloads
+//	GET  /admin/targets      show target settings and circuit breaker state
+//	GET  /metrics            Prometheus text format
+//	GET  /healthz            200 when running, 503 while shutting down
 func (r *Relay) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /events", r.handleEvent)
 	mux.HandleFunc("GET /dead", r.handleDead)
 	mux.HandleFunc("POST /dead/replay", r.handleReplay)
+	mux.HandleFunc("GET /admin/events", r.handleAdminList)
+	mux.HandleFunc("GET /admin/events/{id}", r.handleAdminGet)
+	mux.HandleFunc("GET /admin/targets", r.handleAdminTargets)
 	mux.HandleFunc("GET /metrics", r.handleMetrics)
 	mux.HandleFunc("GET /healthz", r.handleHealth)
 	return mux
@@ -70,7 +77,55 @@ func (r *Relay) handleEvent(w http.ResponseWriter, req *http.Request) {
 	if dup {
 		code = http.StatusOK
 	}
-	writeJSON(w, code, map[string]any{"event_id": id, "duplicate": dup, "targets": len(r.names)})
+	writeJSON(w, code, map[string]any{"event_id": id, "duplicate": dup, "targets": len(r.route(body))})
+}
+
+func (r *Relay) handleAdminList(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	state := q.Get("state")
+	switch state {
+	case "":
+		state = "all"
+	case "pending", "dead", "all":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "state must be pending, dead or all"})
+		return
+	}
+	limit := 0
+	if s := q.Get("limit"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be a positive number"})
+			return
+		}
+		limit = n
+	}
+	views, total, err := r.ListJobs(state, q.Get("target"), limit)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if views == nil {
+		views = []JobView{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": total, "count": len(views), "events": views})
+}
+
+func (r *Relay) handleAdminGet(w http.ResponseWriter, req *http.Request) {
+	views, err := r.FindJobs(req.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if len(views) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no pending or dead job with this job ID or event ID"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(views), "events": views})
+}
+
+func (r *Relay) handleAdminTargets(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, r.Targets())
 }
 
 func (r *Relay) handleDead(w http.ResponseWriter, _ *http.Request) {
@@ -125,10 +180,36 @@ func (r *Relay) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		{"relay_delivery_retries_total", "counter", "Failed attempts scheduled for retry.", s.Retries},
 		{"relay_dead_lettered_total", "counter", "Jobs moved to the dead-letter store.", s.DeadLettered},
 		{"relay_replayed_total", "counter", "Dead jobs moved back to pending.", s.Replayed},
+		{"relay_events_unrouted_total", "counter", "Events that no target accepted by its routing rules.", s.Unrouted},
 		{"relay_recovered_on_start", "gauge", "Pending jobs loaded from disk at start.", s.Recovered},
 		{"relay_queue_pending", "gauge", "Jobs waiting for delivery.", int64(s.Pending)},
 		{"relay_queue_dead", "gauge", "Jobs in the dead-letter store.", int64(s.Dead)},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", m.name, m.help, m.name, m.kind, m.name, m.v)
+	}
+
+	// Circuit breaker lines appear only for targets that have a breaker.
+	var withBreaker []TargetStatus
+	for _, t := range r.Targets() {
+		if t.Breaker != "off" {
+			withBreaker = append(withBreaker, t)
+		}
+	}
+	if len(withBreaker) > 0 {
+		fmt.Fprint(w, "# HELP relay_breaker_state Circuit breaker per target: 0 closed, 1 open, 2 half-open.\n# TYPE relay_breaker_state gauge\n")
+		for _, t := range withBreaker {
+			fmt.Fprintf(w, "relay_breaker_state{target=%q} %d\n", t.Name, map[string]int{"closed": 0, "open": 1, "half-open": 2}[t.Breaker])
+		}
+		fmt.Fprint(w, "# HELP relay_breaker_opens_total Times the circuit breaker opened.\n# TYPE relay_breaker_opens_total counter\n")
+		for _, t := range withBreaker {
+			fmt.Fprintf(w, "relay_breaker_opens_total{target=%q} %d\n", t.Name, t.BreakerOpens)
+		}
+	}
+
+	// Latency of each completed HTTP attempt, per target.
+	const lat = "relay_delivery_latency_seconds"
+	fmt.Fprintf(w, "# HELP %s Duration of delivery attempts that got an answer or a network error.\n# TYPE %s histogram\n", lat, lat)
+	for _, name := range r.names {
+		r.targets[name].hist.writeSeries(w, lat, name)
 	}
 }

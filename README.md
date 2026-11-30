@@ -8,7 +8,9 @@ is slow or down, events get lost or sent twice. This relay sits between them. It
 HTTP, writes them to a file-backed queue before it answers, and delivers each event to every configured
 HTTP target. It sends an idempotency key with every delivery, retries with exponential backoff and jitter,
 moves events that cannot be delivered to a dead-letter store, and lets an operator replay them. It survives
-a crash or restart without losing accepted events.
+a crash or restart without losing accepted events. Each target can have its own routing rules, request
+signature, circuit breaker, and concurrency and rate limits, and an operator can inspect pending and dead
+events over HTTP.
 
 All data in this repository is synthetic. Names such as "Acme Distribution", "WH-DEMO-01" and
 "DEMO-1001" are invented.
@@ -35,54 +37,62 @@ curl -X POST localhost:8080/events -H "Idempotency-Key: DEMO-SHP-1001" \
 curl localhost:8080/metrics
 curl localhost:8080/dead
 curl -X POST localhost:8080/dead/replay            # all, or -d '{"ids":["<job id>"]}'
+curl 'localhost:8080/admin/events?state=pending'   # pending and dead jobs
+```
+
+Or read the targets and their settings from a JSON file (see [Config file](#config-file)):
+
+```sh
+go run ./cmd/relay -addr :8080 -data ./data -config targets.json
 ```
 
 ## Sample output
 
-Real output of `go run ./cmd/demo` from the GitHub Actions run (Linux). Retry timing and the
-order of deliveries change from run to run, because the receiver fails at random.
+Real output of `go run ./cmd/demo` (parts 1 to 12) from a GitHub Actions run on Linux. Retry timing, the order of
+deliveries and latency values change from run to run, because the receiver fails at random. The code runs and
+is tested only in GitHub Actions, on Linux and Windows. The CI job uploads the full demo output as an artifact.
 
 ```text
 == fake receiver fails 40% of requests with 503 and rejects DEMO-BAD-SKU with 422
 == 1. post synthetic shipment events (the first one twice)
 POST /events DEMO-SHP-1001  -> 202 {"duplicate":false,"event_id":"3a76ce30c8ae6abc3a0c0c3cabc8a57e","targets":2}
-  retry     DEMO-SHP-1001  -> wms      attempt 1 failed (HTTP 503), next in 45ms
-  delivered DEMO-SHP-1001  -> billing  attempt 1
+  retry     DEMO-SHP-1001  -> billing  attempt 1 failed (HTTP 503), next in 42ms
+  delivered DEMO-SHP-1001  -> wms      attempt 1
 POST /events DEMO-SHP-1002  -> 202 {"duplicate":false,"event_id":"c3e79071034708c2362e455299ca9db7","targets":2}
-  retry     DEMO-SHP-1002  -> wms      attempt 1 failed (HTTP 503), next in 32ms
-  delivered DEMO-SHP-1002  -> billing  attempt 1
+  delivered DEMO-SHP-1002  -> wms      attempt 1
+  retry     DEMO-SHP-1002  -> billing  attempt 1 failed (HTTP 503), next in 28ms
 POST /events DEMO-SHP-1003  -> 202 {"duplicate":false,"event_id":"eb1cff3c1e5e362f5dd02aa47509ca2d","targets":2}
-  retry     DEMO-SHP-1003  -> wms      attempt 1 failed (HTTP 503), next in 48ms
-  delivered DEMO-SHP-1003  -> billing  attempt 1
+  delivered DEMO-SHP-1003  -> wms      attempt 1
+  retry     DEMO-SHP-1003  -> billing  attempt 1 failed (HTTP 503), next in 29ms
 POST /events DEMO-SHP-1004  -> 202 {"duplicate":false,"event_id":"386ae5497c193639e222b053bb4cdfe7","targets":2}
-  retry     DEMO-SHP-1004  -> wms      attempt 1 failed (HTTP 503), next in 41ms
-  DEAD      DEMO-SHP-1004  -> billing  after 1 attempt(s): HTTP 422 (not retryable)
+  DEAD      DEMO-SHP-1004  -> wms      after 1 attempt(s): HTTP 422 (not retryable)
+  retry     DEMO-SHP-1004  -> billing  attempt 1 failed (HTTP 503), next in 49ms
 POST /events DEMO-SHP-1005  -> 202 {"duplicate":false,"event_id":"b57c21f9260ebf4169996bfec4490a44","targets":2}
-  retry     DEMO-SHP-1005  -> wms      attempt 1 failed (HTTP 503), next in 36ms
-  delivered DEMO-SHP-1005  -> billing  attempt 1
+  delivered DEMO-SHP-1005  -> wms      attempt 1
+  retry     DEMO-SHP-1005  -> billing  attempt 1 failed (HTTP 503), next in 27ms
 POST /events DEMO-SHP-1006  -> 202 {"duplicate":false,"event_id":"93f1d78443a771b06589d9394721e73f","targets":2}
 POST /events DEMO-SHP-1001  -> 200 {"duplicate":true,"event_id":"3a76ce30c8ae6abc3a0c0c3cabc8a57e","targets":2}
 == 2. relay delivers to targets wms and billing
-  retry     DEMO-SHP-1006  -> wms      attempt 1 failed (HTTP 503), next in 27ms
-  retry     DEMO-SHP-1006  -> billing  attempt 1 failed (HTTP 503), next in 32ms
-  delivered DEMO-SHP-1005  -> wms      attempt 2
-  delivered DEMO-SHP-1002  -> wms      attempt 2
-  retry     DEMO-SHP-1006  -> wms      attempt 2 failed (HTTP 503), next in 77ms
-  retry     DEMO-SHP-1006  -> billing  attempt 2 failed (HTTP 503), next in 87ms
-  delivered DEMO-SHP-1001  -> wms      attempt 2
-  DEAD      DEMO-SHP-1004  -> wms      after 2 attempt(s): HTTP 422 (not retryable)
-  delivered DEMO-SHP-1003  -> wms      attempt 2
-  delivered DEMO-SHP-1006  -> wms      attempt 3
-  delivered DEMO-SHP-1006  -> billing  attempt 3
+  retry     DEMO-SHP-1006  -> wms      attempt 1 failed (HTTP 503), next in 39ms
+  retry     DEMO-SHP-1006  -> billing  attempt 1 failed (HTTP 503), next in 41ms
+  delivered DEMO-SHP-1005  -> billing  attempt 2
+  retry     DEMO-SHP-1003  -> billing  attempt 2 failed (HTTP 503), next in 92ms
+  delivered DEMO-SHP-1001  -> billing  attempt 2
+  retry     DEMO-SHP-1002  -> billing  attempt 2 failed (HTTP 503), next in 92ms
+  delivered DEMO-SHP-1006  -> wms      attempt 2
+  DEAD      DEMO-SHP-1004  -> billing  after 2 attempt(s): HTTP 422 (not retryable)
+  delivered DEMO-SHP-1006  -> billing  attempt 2
+  delivered DEMO-SHP-1002  -> billing  attempt 3
+  delivered DEMO-SHP-1003  -> billing  attempt 3
 == delivered 10, retries 9, dead letters 2
 == 3. dead-letter store
 dead DEMO-SHP-1004 -> billing: HTTP 422 (not retryable)
 dead DEMO-SHP-1004 -> wms: HTTP 422 (not retryable)
 == 4. fix the receiver (accept the SKU) and replay the dead letters
 POST /dead/replay -> 200 {"replayed":2}
-  retry     DEMO-SHP-1004  -> billing  attempt 1 failed (HTTP 503), next in 45ms
-  delivered DEMO-SHP-1004  -> wms      attempt 1
-  delivered DEMO-SHP-1004  -> billing  attempt 2
+  delivered DEMO-SHP-1004  -> billing  attempt 1
+  retry     DEMO-SHP-1004  -> wms      attempt 1 failed (HTTP 503), next in 45ms
+  delivered DEMO-SHP-1004  -> wms      attempt 2
 == 5. /metrics
 relay_events_received_total 6
 relay_events_duplicate_total 1
@@ -91,11 +101,75 @@ relay_deliveries_succeeded_total 12
 relay_delivery_retries_total 10
 relay_dead_lettered_total 2
 relay_replayed_total 2
+relay_events_unrouted_total 0
 relay_recovered_on_start 0
 relay_queue_pending 0
 relay_queue_dead 0
+relay_delivery_latency_seconds_sum{target="billing"} 0.003096
+relay_delivery_latency_seconds_count{target="billing"} 15
+relay_delivery_latency_seconds_sum{target="wms"} 0.001462
+relay_delivery_latency_seconds_count{target="wms"} 9
 == receiver saw 24 requests: 10 outages, 2 rejects, 12 unique deliveries, 0 duplicates
 == OK: all 6 shipment events reached both targets; the duplicate post was dropped
+== 6. second relay, with 4 targets read from a JSON config file
+  wms      types=[shipment.*] signed=true max_concurrent=2 rate=0/s breaker_after=0
+  billing  types=[shipment.shipped] signed=false max_concurrent=0 rate=0/s breaker_after=0
+  audit    types=[] signed=false max_concurrent=0 rate=20/s breaker_after=0
+  legacy   types=[] signed=false max_concurrent=1 rate=0/s breaker_after=3
+== 7. post the six shipment events and one inventory event; routing picks the targets
+POST /events DEMO-SHP-1001  shipment.created   -> 202, routed to 3 target(s)
+POST /events DEMO-SHP-1002  shipment.created   -> 202, routed to 3 target(s)
+POST /events DEMO-SHP-1003  shipment.packed    -> 202, routed to 3 target(s)
+  BREAKER   target legacy open after 3 failures in a row; calls pause for 400ms
+POST /events DEMO-SHP-1004  shipment.created   -> 202, routed to 3 target(s)
+  DEAD      DEMO-SHP-1004  -> wms      after 1 attempt(s): HTTP 422 (not retryable)
+POST /events DEMO-SHP-1005  shipment.shipped   -> 202, routed to 4 target(s)
+POST /events DEMO-SHP-1006  shipment.shipped   -> 202, routed to 4 target(s)
+POST /events DEMO-INV-2001  inventory.adjusted -> 202, routed to 2 target(s)
+== 8. receiver B is down: the circuit breaker for target legacy opens and holds its calls
+legacy breaker is open after 3 failed calls
+calls to legacy in the next 100ms of the 400ms cooldown: 0
+== 9. admin endpoints: jobs for target legacy that wait for the breaker
+GET /admin/events?state=pending&target=legacy -> 7 job(s)
+  pending 3a76ce30c8ae6abc3a0c0c3cabc8a57e__legacy attempts=1 last_error="HTTP 503"
+  pending c3e79071034708c2362e455299ca9db7__legacy attempts=1 last_error="HTTP 503"
+  pending eb1cff3c1e5e362f5dd02aa47509ca2d__legacy attempts=1 last_error="HTTP 503"
+  pending 386ae5497c193639e222b053bb4cdfe7__legacy attempts=0 last_error=""
+  pending b57c21f9260ebf4169996bfec4490a44__legacy attempts=0 last_error=""
+  pending 93f1d78443a771b06589d9394721e73f__legacy attempts=0 last_error=""
+  pending 66aa669aa5c069abbca8f9720919632f__legacy attempts=0 last_error=""
+GET /admin/events/3a76ce30c8ae6abc3a0c0c3cabc8a57e__legacy
+  state=pending payload={"carrier":"DEMO-CARRIER-A","customer":"Acme Distribution","event_id":"DEMO-SHP-1001","event_type":"shipment.created","lines":[{"qty":12,"sku":"DEMO-1001"}],"warehouse":"WH-DEMO-01"}
+== 10. receiver B recovers: the breaker sends one probe, closes, and the held jobs go out
+  DEAD      DEMO-SHP-1004  -> audit    after 1 attempt(s): HTTP 422 (not retryable)
+== 11. admin endpoints: dead jobs and target status
+GET /admin/events?state=dead -> 2 job(s)
+  dead 386ae5497c193639e222b053bb4cdfe7__audit: HTTP 422 (not retryable)
+  dead 386ae5497c193639e222b053bb4cdfe7__wms: HTTP 422 (not retryable)
+  target audit    breaker=off       opens=0 in_flight=0
+  target billing  breaker=off       opens=0 in_flight=0
+  target legacy   breaker=closed    opens=1 in_flight=0
+  target wms      breaker=off       opens=0 in_flight=0
+== 12. /metrics: latency histogram for target wms, and breaker lines
+relay_breaker_state{target="legacy"} 0
+relay_breaker_opens_total{target="legacy"} 1
+relay_delivery_latency_seconds_bucket{target="wms",le="0.005"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.01"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.025"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.05"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.1"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.25"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="0.5"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="1"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="2.5"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="5"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="10"} 6
+relay_delivery_latency_seconds_bucket{target="wms",le="+Inf"} 6
+relay_delivery_latency_seconds_sum{target="wms"} 0.001085
+relay_delivery_latency_seconds_count{target="wms"} 6
+== receiver A: 15 requests, 13 unique deliveries, 6 signed requests verified, 0 bad signatures
+== receiver B: 10 requests, 3 outages, 7 unique deliveries
+== OK: routing, signatures, limits, breaker and admin endpoints worked as expected
 ```
 
 The demo does this, in order:
@@ -106,18 +180,141 @@ The demo does this, in order:
 4. Lists the dead-letter store, "fixes" the receiver, and replays the dead letters.
 5. Prints `/metrics` and checks that every event reached both targets exactly once.
 
+Then a second relay runs with four targets that come from `cmd/demo/demo_targets.json`:
+
+6. Loads the config file and prints the settings of each target.
+7. Posts the six shipment events and one inventory event. Routing sends each event only to the targets that
+   want it, and the demo checks the count for every event.
+8. Takes the `legacy` receiver down. Its circuit breaker opens after three failures and holds the calls.
+9. Lists the pending `legacy` jobs and inspects one, with the admin endpoints.
+10. Brings the receiver back. The breaker sends one probe, closes, and the held jobs go out.
+11. Lists the dead jobs (one SKU is rejected) and the target status.
+12. Prints the latency histogram for `wms` and the breaker lines from `/metrics`, then checks that every
+    receiver counted the expected unique deliveries and that every signature was valid.
+
 ## HTTP API
 
-| Method and path      | Purpose                                                                 |
-|----------------------|-------------------------------------------------------------------------|
-| `POST /events`       | Store a JSON object. Key from `Idempotency-Key` header or `event_id`. 202 = new, 200 = duplicate. |
-| `GET /dead`          | List dead-letter jobs with their last error.                            |
-| `POST /dead/replay`  | Move dead jobs back to the queue. Body `{"ids":[...]}` or empty for all. |
-| `GET /metrics`       | Prometheus text format counters and gauges.                             |
-| `GET /healthz`       | 200 with queue sizes; 503 while shutting down.                          |
+| Method and path             | Purpose                                                                 |
+|-----------------------------|-------------------------------------------------------------------------|
+| `POST /events`              | Store a JSON object. Key from `Idempotency-Key` header or `event_id`. 202 = new, 200 = duplicate. `targets` in the answer is the number of targets that take the event. |
+| `GET /dead`                 | List dead-letter jobs with their last error.                            |
+| `POST /dead/replay`         | Move dead jobs back to the queue. Body `{"ids":[...]}` or empty for all. |
+| `GET /admin/events`         | List pending and dead jobs. Query: `state=pending\|dead\|all`, `target=`, `limit=`. |
+| `GET /admin/events/{id}`    | Show one job, or all jobs of one event, with payloads.                  |
+| `GET /admin/targets`        | Show each target's settings, in-flight count and circuit breaker state. |
+| `GET /metrics`              | Prometheus text format counters, gauges and the latency histogram.      |
+| `GET /healthz`              | 200 with queue sizes; 503 while shutting down.                          |
 
 Each delivery is a `POST` to the target with the original body and these headers:
-`Idempotency-Key`, `X-Relay-Event-Id`, `X-Relay-Attempt`.
+`Idempotency-Key`, `X-Relay-Event-Id`, `X-Relay-Attempt`. A target with a secret also gets
+`X-Relay-Timestamp` and `X-Relay-Signature`.
+
+## Config file
+
+`-config targets.json` adds targets to the ones given with `-target`. Only `name` and `url` are required.
+An unknown field is an error, so a typo cannot turn a limit off.
+
+```json
+{
+  "targets": [
+    {
+      "name": "wms",
+      "url": "https://wms.example.test/events",
+      "secret": "demo-secret-not-real",
+      "event_types": ["shipment.*"],
+      "max_concurrent": 2,
+      "rate_per_sec": 10,
+      "burst": 5,
+      "breaker_failures": 5,
+      "breaker_cooldown": "30s"
+    }
+  ]
+}
+```
+
+| Field              | Meaning                                                                      |
+|--------------------|------------------------------------------------------------------------------|
+| `secret`           | Turns on request signing for this target.                                    |
+| `event_types`      | Routing rules. Empty means every event.                                      |
+| `max_concurrent`   | Most requests in flight to this target. 0 = no cap.                          |
+| `rate_per_sec`     | Most requests per second. 0 = no cap.                                        |
+| `burst`            | Token bucket size. Default is `rate_per_sec` rounded up. Needs `rate_per_sec`. |
+| `breaker_failures` | Failures in a row that open the circuit breaker. 0 = no breaker.             |
+| `breaker_cooldown` | Time the breaker stays open, as a string such as `"30s"`. Default 30s.        |
+
+The secret sits in the file as plain text. Keep the file out of version control and set its permissions.
+
+## Routing by event type
+
+A target takes an event when the event's `event_type` string matches one of the target's `event_types`.
+A rule is an exact type (`shipment.shipped`), a prefix (`shipment.*`, which matches `shipment.created` but
+not `shipment`), or `*`. A target without rules takes every event, including events with no `event_type`.
+The relay writes one job per matching target. An event that no target takes is marked as seen, so a resend
+is a duplicate, and `relay_events_unrouted_total` counts it. Routing happens when the event arrives. A
+change to the rules does not move jobs that are already queued.
+
+## Request signatures
+
+For a target with a `secret`, every delivery attempt carries two headers:
+
+```
+X-Relay-Timestamp: 1700000000
+X-Relay-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">
+```
+
+The relay signs at send time, so a retry has a new timestamp. A receiver checks the signature and rejects
+old timestamps to stop replays. `internal/sign` has `Verify` for this, and the fake receiver uses it:
+
+```go
+err := sign.Verify(secret, r.Header, body, time.Now(), 5*time.Minute)
+```
+
+Compare in constant time (`Verify` does). Sign the raw bytes, not a parsed copy.
+
+## Circuit breaker
+
+With `breaker_failures: N`, a target's breaker opens after N failed calls in a row. A failure is a network
+error, a timeout, 408, 429 or 5xx. While the breaker is open, no call goes to that target, and its jobs wait
+in the queue. Waiting does not use up attempts, so the jobs do not move to the dead-letter store. After the
+cooldown, one probe call goes out (half-open). If it succeeds, the breaker closes. If it fails, the breaker
+opens again for another cooldown. A 4xx answer such as 422 counts as a healthy target, because the target
+answered. State shows in `/admin/targets` and in `relay_breaker_state` (0 closed, 1 open, 2 half-open).
+
+## Concurrency and rate limits
+
+`max_concurrent` caps the calls in flight to one target. `rate_per_sec` and `burst` set a token bucket: a
+call needs one token, and tokens refill at `rate_per_sec` up to `burst`. A job that waits for a limit stays
+pending, does not use up an attempt, and goes out when the limit allows. Older jobs go first. The limits
+apply per target, so one slow target does not block the others, except that all targets share the worker
+pool (`-workers`).
+
+## Admin endpoints
+
+```sh
+curl 'localhost:8080/admin/events?state=pending&target=wms&limit=20'
+curl  localhost:8080/admin/events/<job id or event id>
+curl  localhost:8080/admin/targets
+```
+
+The list leaves out payloads. It returns `total` (matches) and `count` (returned, default limit 100,
+largest 1000). A job shows `state` (`pending` or `dead`), `attempts`, `next_attempt_at`, `last_error` and
+`in_flight`. Inspect takes a job ID (`<event id>__<target>`) or an event ID, and returns the payloads.
+Delivered jobs are deleted, so they do not show. These endpoints have no authentication (see Limits).
+
+## Latency histogram
+
+`/metrics` has `relay_delivery_latency_seconds`, a Prometheus histogram with a `target` label. It times
+every delivery attempt that got an answer or a network error, from the start of the request to the end of
+the response body (up to 64 KiB is read). Attempts that shutdown aborts are not counted. Buckets in seconds:
+0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, and `+Inf`.
+
+```
+relay_delivery_latency_seconds_bucket{target="wms",le="0.05"} 6
+relay_delivery_latency_seconds_sum{target="wms"} 0.001085
+relay_delivery_latency_seconds_count{target="wms"} 6
+```
+
+These lines come from the demo output above (the other buckets are left out).
 
 ## Design notes
 
@@ -136,15 +333,21 @@ Each delivery is a `POST` to the target with the original body and these headers
 - **Graceful shutdown.** On SIGINT/SIGTERM the HTTP server stops intake, then the workers finish open
   deliveries. If the grace period ends first, open requests are aborted and their jobs stay in
   `pending/` without an attempt counted.
-- **Simple scheduling.** A ticker picks due jobs from an in-memory index and hands them to a worker pool.
+- **Simple scheduling.** A ticker picks due jobs from an in-memory index, oldest first, and hands them to a
+  worker pool. The same step applies the per-target limits: a job is dispatched only if its target is under
+  `max_concurrent`, has a token, and its breaker allows a call. All of that state sits behind the one
+  existing mutex, and the latency histogram uses atomic counters, so no new lock is needed.
+- **Limits do not cost attempts.** A job that waits for a limit or an open breaker is not dispatched, so its
+  attempt count does not change and it cannot dead-letter while it waits.
 
 ## Layout
 
 ```
 cmd/relay/        service entry point (flags, signals)
-cmd/demo/         one-command demo and synthetic sample events
-internal/relay/   queue store, scheduler, delivery, HTTP API, tests
-internal/flaky/   fake receiver that fails on purpose
+cmd/demo/         one-command demo, synthetic events, demo_targets.json
+internal/relay/   queue store, scheduler, delivery, limits, config file, HTTP API, tests
+internal/sign/    HMAC-SHA256 request signing and checking
+internal/flaky/   fake receiver that fails on purpose and can check signatures
 ```
 
 ## Limits
@@ -153,10 +356,16 @@ internal/flaky/   fake receiver that fails on purpose
 - One file per job suits thousands of queued jobs, not millions. The scheduler scans the in-memory index
   on each tick.
 - No ordering guarantee between events. Retries can deliver a later event first.
-- No authentication on the HTTP API. Put it behind a gateway or bind it to localhost.
+- No authentication on the HTTP API, including `/admin/*`, which shows payloads. Put it behind a gateway or
+  bind it to localhost.
 - The `seen/` markers grow without limit. There is no expiry yet.
-- Target configuration is by flags. A changed target name makes old jobs for that name fail to the
-  dead-letter store.
+- Targets are read at start. A change needs a restart. A changed target name makes old jobs for that name
+  fail to the dead-letter store.
+- Breaker, bucket and in-flight state are in memory. A restart resets them.
+- Limits apply per relay process, not across several relays.
+- `/admin/events` reads the dead-letter directory from disk on each call. It suits thousands of jobs.
+- Secrets in the config file are plain text. There is no environment variable or secret store support.
+- Routing looks at the top-level `event_type` string only.
 
 ## License
 
