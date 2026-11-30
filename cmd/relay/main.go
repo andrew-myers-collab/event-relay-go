@@ -1,6 +1,7 @@
 // Command relay runs the event relay as an HTTP service.
 //
 //	relay -addr :8080 -data ./data -target wms=http://localhost:9001/events -target billing=http://localhost:9002/in
+//	relay -addr :8080 -data ./data -config targets.json
 package main
 
 import (
@@ -43,9 +44,18 @@ func main() {
 	timeout := flag.Duration("timeout", 10*time.Second, "per-request timeout")
 	grace := flag.Duration("grace", 15*time.Second, "shutdown grace period")
 	flag.Var(&targets, "target", "delivery target as name=url (repeat for more)")
+	config := flag.String("config", "", "JSON file with targets and their settings (adds to -target)")
 	flag.Parse()
 
 	logger := log.New(os.Stderr, "relay ", log.LstdFlags)
+	if *config != "" {
+		fromFile, err := relay.LoadTargets(*config)
+		if err != nil {
+			logger.Fatal(err)
+		}
+		logger.Printf("loaded %d target(s) from %s", len(fromFile), *config)
+		targets = append(fromFile, targets...)
+	}
 	r, err := relay.New(relay.Config{
 		DataDir: *data, Targets: targets, Workers: *workers, MaxAttempts: *attempts,
 		BaseBackoff: *base, MaxBackoff: *maxB, Timeout: *timeout, Logger: logger,

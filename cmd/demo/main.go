@@ -113,7 +113,7 @@ func run(failRate float64, seed uint64) error {
 	m, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	for _, line := range strings.Split(string(m), "\n") {
-		if strings.HasPrefix(line, "relay_") {
+		if strings.HasPrefix(line, "relay_") && !strings.Contains(line, "_bucket") {
 			fmt.Println(line)
 		}
 	}
@@ -132,7 +132,7 @@ func run(failRate float64, seed uint64) error {
 		return fmt.Errorf("receiver accepted %d unique deliveries, want %d", rst.Unique, want)
 	}
 	fmt.Printf("== OK: all %d shipment events reached both targets; the duplicate post was dropped\n", len(events)-1)
-	return nil
+	return runConfigured()
 }
 
 func call(url, body string) (int, string, error) {
