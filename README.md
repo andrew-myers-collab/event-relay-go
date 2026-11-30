@@ -1,5 +1,7 @@
 # event-relay-go
 
+[![ci](https://github.com/andrew-myers-collab/event-relay-go/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/event-relay-go/actions/workflows/ci.yml)
+
 A small integration relay in Go, standard library only. Systems that emit events (for example a warehouse
 system that posts "shipment created") often call downstream systems directly. When a downstream system
 is slow or down, events get lost or sent twice. This relay sits between them. It accepts JSON events over
@@ -37,8 +39,64 @@ curl -X POST localhost:8080/dead/replay            # all, or -d '{"ids":["<job i
 
 ## Sample output
 
-Not captured yet. The build machine blocks newly built executables, so the demo has not been run there.
-Run `go run ./cmd/demo` and paste its output here before publishing.
+Real output of `go run ./cmd/demo` from the GitHub Actions run (Linux). Retry timing and the
+order of deliveries change from run to run, because the receiver fails at random.
+
+```text
+== fake receiver fails 40% of requests with 503 and rejects DEMO-BAD-SKU with 422
+== 1. post synthetic shipment events (the first one twice)
+POST /events DEMO-SHP-1001  -> 202 {"duplicate":false,"event_id":"3a76ce30c8ae6abc3a0c0c3cabc8a57e","targets":2}
+  retry     DEMO-SHP-1001  -> wms      attempt 1 failed (HTTP 503), next in 45ms
+  delivered DEMO-SHP-1001  -> billing  attempt 1
+POST /events DEMO-SHP-1002  -> 202 {"duplicate":false,"event_id":"c3e79071034708c2362e455299ca9db7","targets":2}
+  retry     DEMO-SHP-1002  -> wms      attempt 1 failed (HTTP 503), next in 32ms
+  delivered DEMO-SHP-1002  -> billing  attempt 1
+POST /events DEMO-SHP-1003  -> 202 {"duplicate":false,"event_id":"eb1cff3c1e5e362f5dd02aa47509ca2d","targets":2}
+  retry     DEMO-SHP-1003  -> wms      attempt 1 failed (HTTP 503), next in 48ms
+  delivered DEMO-SHP-1003  -> billing  attempt 1
+POST /events DEMO-SHP-1004  -> 202 {"duplicate":false,"event_id":"386ae5497c193639e222b053bb4cdfe7","targets":2}
+  retry     DEMO-SHP-1004  -> wms      attempt 1 failed (HTTP 503), next in 41ms
+  DEAD      DEMO-SHP-1004  -> billing  after 1 attempt(s): HTTP 422 (not retryable)
+POST /events DEMO-SHP-1005  -> 202 {"duplicate":false,"event_id":"b57c21f9260ebf4169996bfec4490a44","targets":2}
+  retry     DEMO-SHP-1005  -> wms      attempt 1 failed (HTTP 503), next in 36ms
+  delivered DEMO-SHP-1005  -> billing  attempt 1
+POST /events DEMO-SHP-1006  -> 202 {"duplicate":false,"event_id":"93f1d78443a771b06589d9394721e73f","targets":2}
+POST /events DEMO-SHP-1001  -> 200 {"duplicate":true,"event_id":"3a76ce30c8ae6abc3a0c0c3cabc8a57e","targets":2}
+== 2. relay delivers to targets wms and billing
+  retry     DEMO-SHP-1006  -> wms      attempt 1 failed (HTTP 503), next in 27ms
+  retry     DEMO-SHP-1006  -> billing  attempt 1 failed (HTTP 503), next in 32ms
+  delivered DEMO-SHP-1005  -> wms      attempt 2
+  delivered DEMO-SHP-1002  -> wms      attempt 2
+  retry     DEMO-SHP-1006  -> wms      attempt 2 failed (HTTP 503), next in 77ms
+  retry     DEMO-SHP-1006  -> billing  attempt 2 failed (HTTP 503), next in 87ms
+  delivered DEMO-SHP-1001  -> wms      attempt 2
+  DEAD      DEMO-SHP-1004  -> wms      after 2 attempt(s): HTTP 422 (not retryable)
+  delivered DEMO-SHP-1003  -> wms      attempt 2
+  delivered DEMO-SHP-1006  -> wms      attempt 3
+  delivered DEMO-SHP-1006  -> billing  attempt 3
+== delivered 10, retries 9, dead letters 2
+== 3. dead-letter store
+dead DEMO-SHP-1004 -> billing: HTTP 422 (not retryable)
+dead DEMO-SHP-1004 -> wms: HTTP 422 (not retryable)
+== 4. fix the receiver (accept the SKU) and replay the dead letters
+POST /dead/replay -> 200 {"replayed":2}
+  retry     DEMO-SHP-1004  -> billing  attempt 1 failed (HTTP 503), next in 45ms
+  delivered DEMO-SHP-1004  -> wms      attempt 1
+  delivered DEMO-SHP-1004  -> billing  attempt 2
+== 5. /metrics
+relay_events_received_total 6
+relay_events_duplicate_total 1
+relay_delivery_attempts_total 24
+relay_deliveries_succeeded_total 12
+relay_delivery_retries_total 10
+relay_dead_lettered_total 2
+relay_replayed_total 2
+relay_recovered_on_start 0
+relay_queue_pending 0
+relay_queue_dead 0
+== receiver saw 24 requests: 10 outages, 2 rejects, 12 unique deliveries, 0 duplicates
+== OK: all 6 shipment events reached both targets; the duplicate post was dropped
+```
 
 The demo does this, in order:
 
