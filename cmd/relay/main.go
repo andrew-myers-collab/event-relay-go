@@ -1,0 +1,81 @@
+// Command relay runs the event relay as an HTTP service.
+//
+//	relay -addr :8080 -data ./data -target wms=http://localhost:9001/events -target billing=http://localhost:9002/in
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"eventrelay/internal/relay"
+)
+
+type targetList []relay.Target
+
+func (t *targetList) String() string { return fmt.Sprint(*t) }
+
+func (t *targetList) Set(v string) error {
+	name, url, ok := strings.Cut(v, "=")
+	if !ok {
+		return errors.New("use name=url")
+	}
+	*t = append(*t, relay.Target{Name: name, URL: url})
+	return nil
+}
+
+func main() {
+	var targets targetList
+	addr := flag.String("addr", ":8080", "listen address")
+	data := flag.String("data", "data", "queue directory")
+	workers := flag.Int("workers", 4, "parallel deliveries")
+	attempts := flag.Int("max-attempts", 8, "attempts before dead letter")
+	base := flag.Duration("base-backoff", 500*time.Millisecond, "first retry delay")
+	maxB := flag.Duration("max-backoff", 30*time.Second, "retry delay cap")
+	timeout := flag.Duration("timeout", 10*time.Second, "per-request timeout")
+	grace := flag.Duration("grace", 15*time.Second, "shutdown grace period")
+	flag.Var(&targets, "target", "delivery target as name=url (repeat for more)")
+	flag.Parse()
+
+	logger := log.New(os.Stderr, "relay ", log.LstdFlags)
+	r, err := relay.New(relay.Config{
+		DataDir: *data, Targets: targets, Workers: *workers, MaxAttempts: *attempts,
+		BaseBackoff: *base, MaxBackoff: *maxB, Timeout: *timeout, Logger: logger,
+	})
+	if err != nil {
+		logger.Fatal(err)
+	}
+	s := r.Snapshot()
+	logger.Printf("recovered %d pending, %d dead jobs from %s", s.Pending, s.Dead, *data)
+	r.Start()
+
+	srv := &http.Server{Addr: *addr, Handler: r.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Fatal(err)
+		}
+	}()
+	logger.Printf("listening on %s", *addr)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+
+	// Stop intake first, then let the workers finish.
+	logger.Print("shutting down")
+	sctx, cancel := context.WithTimeout(context.Background(), *grace)
+	defer cancel()
+	srv.Shutdown(sctx)
+	if err := r.Shutdown(sctx); err != nil {
+		logger.Printf("grace period ended; open jobs stay queued: %v", err)
+	}
+	logger.Print("stopped")
+}

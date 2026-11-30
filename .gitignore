@@ -1,0 +1,13 @@
+# Build output
+/bin/
+*.exe
+*.test
+*.out
+.gotmp/
+
+# Runtime queue data
+/data/
+
+# Editors
+.vscode/
+.idea/
