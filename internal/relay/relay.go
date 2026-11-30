@@ -1,5 +1,7 @@
 // Package relay accepts JSON events, keeps them in a file-backed queue and
 // delivers them to HTTP targets with retries, backoff and a dead-letter store.
+// Each target can have routing rules, a request signature, a circuit breaker
+// and limits on concurrency and rate.
 package relay
 
 import (
@@ -12,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -20,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"eventrelay/internal/sign"
 )
 
 // ErrShuttingDown is returned when the relay no longer accepts work.
@@ -27,10 +32,59 @@ var ErrShuttingDown = errors.New("relay is shutting down")
 
 var targetName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// Target is a named HTTP endpoint that receives every event.
+// Target is a named HTTP endpoint. Only Name and URL are required. The JSON
+// tags match the config file read by LoadTargets.
 type Target struct {
-	Name string
-	URL  string
+	Name string `json:"name"`
+	URL  string `json:"url"`
+
+	// Secret turns on HMAC-SHA256 signing. See package sign.
+	Secret string `json:"secret,omitempty"`
+	// EventTypes limits which events go to this target: "a.b", "a.*" or "*".
+	// Empty means every event.
+	EventTypes []string `json:"event_types,omitempty"`
+	// MaxConcurrent caps requests in flight to this target. 0 means no cap.
+	MaxConcurrent int `json:"max_concurrent,omitempty"`
+	// RatePerSec caps requests per second. Burst is the bucket size
+	// (default: RatePerSec rounded up). 0 means no cap.
+	RatePerSec float64 `json:"rate_per_sec,omitempty"`
+	Burst      int     `json:"burst,omitempty"`
+	// BreakerFailures is the number of failures in a row that opens the
+	// circuit breaker. 0 turns the breaker off. BreakerCooldown is how long
+	// it stays open (default 30s).
+	BreakerFailures int      `json:"breaker_failures,omitempty"`
+	BreakerCooldown Duration `json:"breaker_cooldown,omitempty"`
+}
+
+// targetState is a target plus its runtime state.
+type targetState struct {
+	Target
+	hist *histogram // atomic, needs no lock
+
+	// These fields are guarded by Relay.mu.
+	br     *breaker // nil when the breaker is off
+	bucket *bucket  // nil when there is no rate limit
+	active int      // deliveries dispatched and not yet finished
+}
+
+// admit decides whether one more job may go to the target now. When it
+// returns true, the caller must run the job and then call Relay.release.
+func (t *targetState) admit(now time.Time) bool {
+	if t.MaxConcurrent > 0 && t.active >= t.MaxConcurrent {
+		return false
+	}
+	if t.bucket != nil && !t.bucket.ready(now) {
+		return false
+	}
+	// The breaker goes last because allow may grant a half-open probe.
+	if t.br != nil && !t.br.allow(now) {
+		return false
+	}
+	if t.bucket != nil {
+		t.bucket.take()
+	}
+	t.active++
+	return true
 }
 
 // Config holds relay settings. Zero values get defaults in New.
@@ -51,20 +105,20 @@ type Config struct {
 // Stats is a point-in-time copy of the relay counters.
 type Stats struct {
 	Received, Duplicates, Delivered, Attempts, Retries int64
-	DeadLettered, Replayed, Recovered                  int64
+	DeadLettered, Replayed, Recovered, Unrouted        int64
 	Pending, Dead                                      int
 }
 
 type counters struct {
 	received, duplicates, delivered, attempts, retries atomic.Int64
-	deadLettered, replayed, recovered                  atomic.Int64
+	deadLettered, replayed, recovered, unrouted        atomic.Int64
 }
 
 // Relay is the queue plus its delivery workers.
 type Relay struct {
 	cfg     Config
 	store   *Store
-	targets map[string]string
+	targets map[string]*targetState // read-only after New
 	names   []string
 
 	ingestMu  sync.Mutex // makes the seen-check and the write one step
@@ -107,7 +161,7 @@ func New(cfg Config) (*Relay, error) {
 
 	r := &Relay{
 		cfg:      cfg,
-		targets:  map[string]string{},
+		targets:  map[string]*targetState{},
 		pending:  map[string]*Job{},
 		inflight: map[string]bool{},
 		work:     make(chan *Job),
@@ -122,10 +176,28 @@ func New(cfg Config) (*Relay, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return nil, fmt.Errorf("bad URL for target %s: %q", t.Name, t.URL)
 		}
+		if err := validateTarget(t); err != nil {
+			return nil, err
+		}
 		if _, dup := r.targets[t.Name]; dup {
 			return nil, fmt.Errorf("duplicate target %q", t.Name)
 		}
-		r.targets[t.Name] = t.URL
+		ts := &targetState{Target: t, hist: newHistogram()}
+		if t.BreakerFailures > 0 {
+			cooldown := time.Duration(t.BreakerCooldown)
+			if cooldown == 0 {
+				cooldown = defaultBreakerCooldown
+			}
+			ts.br = newBreaker(t.BreakerFailures, cooldown)
+		}
+		if t.RatePerSec > 0 {
+			burst := t.Burst
+			if burst == 0 {
+				burst = max(1, int(math.Ceil(t.RatePerSec)))
+			}
+			ts.bucket = newBucket(t.RatePerSec, burst, time.Now())
+		}
+		r.targets[t.Name] = ts
 		r.names = append(r.names, t.Name)
 	}
 	sort.Strings(r.names)
@@ -184,8 +256,23 @@ func Backoff(attempt int, base, max time.Duration, rnd float64) time.Duration {
 	return d/2 + time.Duration(rnd*float64(d/2))
 }
 
-// Ingest stores one event for every target. A key that was seen before
-// returns duplicate=true and stores nothing.
+// route returns the names of the targets that take this payload, by its
+// event_type and the routing rules of each target.
+func (r *Relay) route(payload []byte) []string {
+	typ := eventTypeOf(payload)
+	var out []string
+	for _, name := range r.names {
+		if matchEvent(r.targets[name].EventTypes, typ) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// Ingest stores one event for every target whose routing rules accept it.
+// An event that no target accepts is recorded as seen and counted as
+// unrouted. A key that was seen before returns duplicate=true and stores
+// nothing.
 func (r *Relay) Ingest(key string, payload json.RawMessage) (eventID string, duplicate bool, err error) {
 	if r.draining.Load() {
 		return "", false, ErrShuttingDown
@@ -199,7 +286,7 @@ func (r *Relay) Ingest(key string, payload json.RawMessage) (eventID string, dup
 	}
 	now := time.Now().UTC()
 	var jobs []*Job
-	for _, name := range r.names {
+	for _, name := range r.route(payload) {
 		j := &Job{
 			ID: id + "__" + name, EventID: id, IdempotencyKey: key, Target: name,
 			Payload: payload, NextAttemptAt: now, CreatedAt: now,
@@ -222,6 +309,9 @@ func (r *Relay) Ingest(key string, payload json.RawMessage) (eventID string, dup
 	}
 	r.mu.Unlock()
 	r.m.received.Add(1)
+	if len(jobs) == 0 {
+		r.m.unrouted.Add(1)
+	}
 	r.poke()
 	return id, false, nil
 }
@@ -287,7 +377,7 @@ func (r *Relay) schedule() {
 			case <-r.stop:
 				r.mu.Lock()
 				for _, rest := range due[i:] {
-					delete(r.inflight, rest.ID)
+					r.release(rest)
 				}
 				r.mu.Unlock()
 				return
@@ -296,30 +386,74 @@ func (r *Relay) schedule() {
 	}
 }
 
-// due marks and returns the jobs whose retry time has come.
+// due marks and returns the jobs that may go out now: their retry time has
+// come and their target accepts one more call (concurrency cap, rate limit
+// and circuit breaker). Jobs that wait for a limit stay pending and do not
+// use up an attempt. Older jobs go first.
 func (r *Relay) due() []*Job {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
-	var out []*Job
+	var ready []*Job
 	for id, j := range r.pending {
 		if !r.inflight[id] && !j.NextAttemptAt.After(now) {
-			r.inflight[id] = true
-			out = append(out, j)
+			ready = append(ready, j)
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].NextAttemptAt.Before(out[b].NextAttemptAt) })
+	sort.Slice(ready, func(a, b int) bool {
+		if !ready[a].NextAttemptAt.Equal(ready[b].NextAttemptAt) {
+			return ready[a].NextAttemptAt.Before(ready[b].NextAttemptAt)
+		}
+		return ready[a].ID < ready[b].ID
+	})
+	var out []*Job
+	for _, j := range ready {
+		// A job for an unknown target goes out so that post can dead-letter it.
+		if ts := r.targets[j.Target]; ts != nil && !ts.admit(now) {
+			continue
+		}
+		r.inflight[j.ID] = true
+		out = append(out, j)
+	}
 	return out
 }
 
+// release ends the dispatch of a job. The caller holds r.mu.
+func (r *Relay) release(j *Job) {
+	delete(r.inflight, j.ID)
+	if ts := r.targets[j.Target]; ts != nil {
+		ts.active--
+	}
+}
+
 func (r *Relay) deliver(j *Job) {
+	ts := r.targets[j.Target] // nil for an unknown target
+	start := time.Now()
 	permanent, err := r.post(j)
+	elapsed := time.Since(start)
+	aborted := err != nil && r.ctx.Err() != nil
+	if ts != nil && !aborted {
+		ts.hist.observe(elapsed)
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	defer delete(r.inflight, j.ID)
+	defer r.release(j)
 
-	if err != nil && r.ctx.Err() != nil {
+	if aborted {
+		if ts != nil && ts.br != nil {
+			ts.br.cancel()
+		}
 		return // Shutdown aborted the request; the job stays as it was.
+	}
+	if ts != nil && ts.br != nil {
+		// A 4xx answer shows that the target is up, so it is not a failure.
+		if err == nil || permanent {
+			ts.br.success()
+		} else if ts.br.failure(time.Now()) {
+			r.logf("BREAKER   target %s open after %d failures in a row; calls pause for %v",
+				ts.Name, ts.BreakerFailures, ts.br.cooldown)
+		}
 	}
 	if err == nil {
 		if e := r.store.DeleteJob(statePending, j.ID); e != nil {
@@ -357,13 +491,13 @@ func (r *Relay) deliver(j *Job) {
 // post sends the job once. permanent=true means a retry cannot help.
 func (r *Relay) post(j *Job) (permanent bool, err error) {
 	r.m.attempts.Add(1)
-	target, ok := r.targets[j.Target]
+	ts, ok := r.targets[j.Target]
 	if !ok {
 		return true, fmt.Errorf("target %q is not configured", j.Target)
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(j.Payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL, bytes.NewReader(j.Payload))
 	if err != nil {
 		return true, err
 	}
@@ -371,6 +505,10 @@ func (r *Relay) post(j *Job) (permanent bool, err error) {
 	req.Header.Set("Idempotency-Key", j.IdempotencyKey)
 	req.Header.Set("X-Relay-Event-Id", j.EventID)
 	req.Header.Set("X-Relay-Attempt", fmt.Sprint(j.Attempts+1))
+	if ts.Secret != "" {
+		// Sign at send time, so every retry carries a fresh timestamp.
+		sign.Apply(req.Header, ts.Secret, j.Payload, time.Now())
+	}
 	resp, err := r.cfg.Client.Do(req)
 	if err != nil {
 		return false, err
@@ -438,6 +576,6 @@ func (r *Relay) Snapshot() Stats {
 		Delivered: r.m.delivered.Load(), Attempts: r.m.attempts.Load(),
 		Retries: r.m.retries.Load(), DeadLettered: r.m.deadLettered.Load(),
 		Replayed: r.m.replayed.Load(), Recovered: r.m.recovered.Load(),
-		Pending: pending, Dead: dead,
+		Unrouted: r.m.unrouted.Load(), Pending: pending, Dead: dead,
 	}
 }
