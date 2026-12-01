@@ -142,3 +142,31 @@ func (s *Store) Seen(eventID string) bool {
 func (s *Store) MarkSeen(eventID string) error {
 	return s.writeAtomic(stateSeen, eventID, []byte(time.Now().UTC().Format(time.RFC3339Nano)))
 }
+
+// PruneSeen removes the seen markers whose file modification time is
+// before the given time, and returns how many it removed.
+func (s *Store) PruneSeen(before time.Time) (int, error) {
+	entries, err := os.ReadDir(filepath.Join(s.dir, stateSeen))
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.ModTime().Before(before) {
+			continue // a missing file needs no prune
+		}
+		err = os.Remove(s.path(stateSeen, e.Name()))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}

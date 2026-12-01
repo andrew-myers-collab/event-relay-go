@@ -2,6 +2,7 @@
 //
 //	relay -addr :8080 -data ./data -target wms=http://localhost:9001/events -target billing=http://localhost:9002/in
 //	relay -addr :8080 -data ./data -config targets.json
+//	RELAY_ADMIN_TOKEN=... relay -config targets.json -seen-ttl 168h
 package main
 
 import (
@@ -45,7 +46,16 @@ func main() {
 	grace := flag.Duration("grace", 15*time.Second, "shutdown grace period")
 	flag.Var(&targets, "target", "delivery target as name=url (repeat for more)")
 	config := flag.String("config", "", "JSON file with targets and their settings (adds to -target)")
+	seenTTL := flag.Duration("seen-ttl", 0, "remove seen markers older than this, such as 168h (0 = keep forever)")
+	adminToken := flag.String("admin-token", "", "bearer token for /admin/*, /dead and /dead/replay (or env RELAY_ADMIN_TOKEN)")
+	ingestToken := flag.String("ingest-token", "", "bearer token for POST /events (or env RELAY_INGEST_TOKEN)")
 	flag.Parse()
+	if *adminToken == "" {
+		*adminToken = os.Getenv("RELAY_ADMIN_TOKEN")
+	}
+	if *ingestToken == "" {
+		*ingestToken = os.Getenv("RELAY_INGEST_TOKEN")
+	}
 
 	logger := log.New(os.Stderr, "relay ", log.LstdFlags)
 	if *config != "" {
@@ -59,6 +69,7 @@ func main() {
 	r, err := relay.New(relay.Config{
 		DataDir: *data, Targets: targets, Workers: *workers, MaxAttempts: *attempts,
 		BaseBackoff: *base, MaxBackoff: *maxB, Timeout: *timeout, Logger: logger,
+		SeenTTL: *seenTTL, AdminToken: *adminToken, IngestToken: *ingestToken,
 	})
 	if err != nil {
 		logger.Fatal(err)
