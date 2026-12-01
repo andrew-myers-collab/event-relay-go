@@ -45,7 +45,9 @@ var eventPattern = regexp.MustCompile(`^(\*|[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*(\.
 //	  "burst": 5, "breaker_failures": 5, "breaker_cooldown": "30s"}]}
 //
 // Only name and url are required. An unknown field is an error, so a typo
-// does not turn a limit off by accident. New checks the values.
+// does not turn a limit off by accident. New checks the values. A target
+// can set "secret_env": "NAME" in place of "secret" to read the secret from
+// an environment variable.
 func LoadTargets(path string) ([]Target, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -63,7 +65,29 @@ func LoadTargets(path string) ([]Target, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("%s: unexpected data after the JSON object", path)
 	}
+	for i := range file.Targets {
+		if err := resolveSecret(&file.Targets[i]); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
 	return file.Targets, nil
+}
+
+// resolveSecret reads the secret of a target from the variable that
+// secret_env names. Error texts name the variable, never the value.
+func resolveSecret(t *Target) error {
+	if t.SecretEnv == "" {
+		return nil
+	}
+	if t.Secret != "" {
+		return fmt.Errorf("target %s: set secret or secret_env, not both", t.Name)
+	}
+	v := os.Getenv(t.SecretEnv)
+	if v == "" {
+		return fmt.Errorf("target %s: environment variable %s is not set or is empty", t.Name, t.SecretEnv)
+	}
+	t.Secret = v
+	return nil
 }
 
 // validateTarget checks the optional settings of a target.

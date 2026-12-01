@@ -113,6 +113,10 @@ func run(failRate float64, seed uint64) error {
 	m, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	for _, line := range strings.Split(string(m), "\n") {
+		// Part 5 keeps its original metric list; later metrics are left out.
+		if strings.HasPrefix(line, "relay_seen_pruned_total") || strings.HasPrefix(line, "relay_jobs_unknown_target") {
+			continue
+		}
 		if strings.HasPrefix(line, "relay_") && !strings.Contains(line, "_bucket") {
 			fmt.Println(line)
 		}
