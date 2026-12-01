@@ -194,16 +194,19 @@ Then a second relay runs with four targets that come from `cmd/demo/demo_targets
 
 ## HTTP API
 
-| Method and path             | Purpose                                                                 |
-|-----------------------------|-------------------------------------------------------------------------|
-| `POST /events`              | Store a JSON object. Key from `Idempotency-Key` header or `event_id`. 202 = new, 200 = duplicate. `targets` in the answer is the number of targets that take the event. |
-| `GET /dead`                 | List dead-letter jobs with their last error.                            |
-| `POST /dead/replay`         | Move dead jobs back to the queue. Body `{"ids":[...]}` or empty for all. |
-| `GET /admin/events`         | List pending and dead jobs. Query: `state=pending\|dead\|all`, `target=`, `limit=`. |
-| `GET /admin/events/{id}`    | Show one job, or all jobs of one event, with payloads.                  |
-| `GET /admin/targets`        | Show each target's settings, in-flight count and circuit breaker state. |
-| `GET /metrics`              | Prometheus text format counters, gauges and the latency histogram.      |
-| `GET /healthz`              | 200 with queue sizes; 503 while shutting down.                          |
+| Method and path             | Token  | Purpose                                                                 |
+|-----------------------------|--------|-------------------------------------------------------------------------|
+| `POST /events`              | ingest | Store a JSON object. Key from `Idempotency-Key` header or `event_id`. 202 = new, 200 = duplicate. `targets` in the answer is the number of targets that take the event. |
+| `GET /dead`                 | admin  | List dead-letter jobs with their last error.                            |
+| `POST /dead/replay`         | admin  | Move dead jobs back to the queue. Body `{"ids":[...]}` or empty for all. |
+| `GET /admin/events`         | admin  | List pending and dead jobs. Query: `state=pending\|dead\|all`, `target=`, `limit=`. |
+| `GET /admin/events/{id}`    | admin  | Show one job, or all jobs of one event, with payloads.                  |
+| `GET /admin/targets`        | admin  | Show each target's settings, in-flight count and circuit breaker state. |
+| `GET /metrics`              | none   | Prometheus text format counters, gauges and the latency histogram.      |
+| `GET /healthz`              | none   | 200 with queue sizes; 503 while shutting down.                          |
+
+The Token column applies only when that token is set (see [Bearer tokens](#bearer-tokens)). With no
+token set, every path is open, as before.
 
 Each delivery is a `POST` to the target with the original body and these headers:
 `Idempotency-Key`, `X-Relay-Event-Id`, `X-Relay-Attempt`. A target with a secret also gets
@@ -235,6 +238,7 @@ An unknown field is an error, so a typo cannot turn a limit off.
 | Field              | Meaning                                                                      |
 |--------------------|------------------------------------------------------------------------------|
 | `secret`           | Turns on request signing for this target.                                    |
+| `secret_env`       | Name of an environment variable that holds the secret. Use it in place of `secret`, not with it. |
 | `event_types`      | Routing rules. Empty means every event.                                      |
 | `max_concurrent`   | Most requests in flight to this target. 0 = no cap.                          |
 | `rate_per_sec`     | Most requests per second. 0 = no cap.                                        |
@@ -242,7 +246,86 @@ An unknown field is an error, so a typo cannot turn a limit off.
 | `breaker_failures` | Failures in a row that open the circuit breaker. 0 = no breaker.             |
 | `breaker_cooldown` | Time the breaker stays open, as a string such as `"30s"`. Default 30s.        |
 
-The secret sits in the file as plain text. Keep the file out of version control and set its permissions.
+A `secret` sits in the file as plain text. To keep it out of the file, use `secret_env` (next section).
+
+## Secrets from the environment
+
+A target can name an environment variable in place of a plain-text secret:
+
+```json
+{"targets": [{"name": "wms", "url": "https://wms.example.test/events", "secret_env": "WMS_SIGNING_SECRET"}]}
+```
+
+`LoadTargets` reads the variable when the relay starts. These are errors, and the relay does not start:
+
+- Both `secret` and `secret_env` are set on one target.
+- The variable is not set, or is empty. The error names the variable, never a value.
+
+The resolved secret never shows in `/admin/targets` (it shows `"signed": true` only). The demo config
+still uses `secret`, so the demo runs with no setup.
+
+## Service flags
+
+| Flag                        | Default | Meaning                                                              |
+|-----------------------------|---------|----------------------------------------------------------------------|
+| `-addr`                     | `:8080` | Listen address.                                                      |
+| `-data`                     | `data`  | Queue directory.                                                     |
+| `-target name=url`          |         | A delivery target. Repeat for more.                                  |
+| `-config FILE`              |         | JSON file with targets and their settings (adds to `-target`).       |
+| `-workers`                  | 4       | Parallel deliveries.                                                 |
+| `-max-attempts`             | 8       | Attempts before dead letter.                                         |
+| `-base-backoff`             | 500ms   | First retry delay.                                                   |
+| `-max-backoff`              | 30s     | Retry delay cap.                                                     |
+| `-timeout`                  | 10s     | Per-request timeout.                                                 |
+| `-grace`                    | 15s     | Shutdown grace period.                                               |
+| `-seen-ttl`                 | 0       | Remove `seen/` markers older than this, such as `168h`. 0 = keep forever. |
+| `-admin-token`              | empty   | Bearer token for `/admin/*`, `/dead`, `/dead/replay`. Env `RELAY_ADMIN_TOKEN` when the flag is empty. |
+| `-ingest-token`             | empty   | Bearer token for `POST /events`. Env `RELAY_INGEST_TOKEN` when the flag is empty. |
+
+In Go, the same settings are fields of `relay.Config`: `SeenTTL`, `AdminToken` and `IngestToken` are new,
+and their zero values keep the old behavior.
+
+## Bearer tokens
+
+With `-admin-token` or `-ingest-token` set, the guarded paths need this header:
+
+```sh
+curl -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" localhost:8080/admin/targets
+curl -X POST localhost:8080/events -H "Authorization: Bearer $RELAY_INGEST_TOKEN" \
+  -H "Idempotency-Key: DEMO-SHP-1001" -d '{"event_type":"shipment.created"}'
+```
+
+A missing or wrong token gets HTTP 401, the header `WWW-Authenticate: Bearer` and the body
+`{"error":"unauthorized"}`. The admin token guards `/admin/*`, `/dead` and `/dead/replay`. The ingest token
+guards `POST /events`. One token does not open the paths of the other. `/healthz` and `/metrics` stay open,
+so health checks and scrapers need no token. The compare uses `crypto/subtle.ConstantTimeCompare` on
+SHA-256 sums of both values, so its time does not depend on the token. Prefer the environment variables to
+the flags, because other users of the host can see process flags. The token travels in clear text over
+plain HTTP, so use TLS in front of the relay when the network is not trusted.
+
+## Expiry for seen markers
+
+Each accepted key leaves a small marker file in `seen/`. With `-seen-ttl 168h` (`Config.SeenTTL`), the
+relay removes a marker when its file modification time is older than now minus the TTL. It prunes once at
+start and then once an hour, from the existing scheduler loop (no extra goroutine). The default, 0, keeps
+markers forever, as before.
+
+A key whose marker was pruned is accepted again as a new event. Pick a TTL that is longer than the time
+in which a sender can resend the same event. `relay_seen_pruned_total` counts the removed markers.
+
+## Jobs for unknown targets
+
+A job keeps the name of its target. When a target is renamed or removed from the config, its pending jobs
+stay in `pending/` and go to the dead-letter store when they are due, as before. At start the relay now
+logs one warning per unknown name:
+
+```
+WARNING   2 pending job(s) for target "old-wms", which is not configured; they will go to the dead-letter store
+```
+
+`Relay.OrphanTargets()` returns the pending count per unknown name, and the gauge
+`relay_jobs_unknown_target` shows the total. To keep the jobs, restore the old name, or let them dead-letter
+and replay them after you add the target back.
 
 ## Routing by event type
 
@@ -299,7 +382,8 @@ curl  localhost:8080/admin/targets
 The list leaves out payloads. It returns `total` (matches) and `count` (returned, default limit 100,
 largest 1000). A job shows `state` (`pending` or `dead`), `attempts`, `next_attempt_at`, `last_error` and
 `in_flight`. Inspect takes a job ID (`<event id>__<target>`) or an event ID, and returns the payloads.
-Delivered jobs are deleted, so they do not show. These endpoints have no authentication (see Limits).
+Delivered jobs are deleted, so they do not show. Set `-admin-token` to guard these endpoints (see
+[Bearer tokens](#bearer-tokens)).
 
 ## Latency histogram
 
@@ -316,6 +400,30 @@ relay_delivery_latency_seconds_count{target="wms"} 6
 
 These lines come from the demo output above (the other buckets are left out).
 
+## Metrics
+
+| Metric                              | Type      | Meaning                                                   |
+|-------------------------------------|-----------|-----------------------------------------------------------|
+| `relay_events_received_total`       | counter   | Events accepted (not counting duplicates).                |
+| `relay_events_duplicate_total`      | counter   | Events dropped because the idempotency key was seen.      |
+| `relay_delivery_attempts_total`     | counter   | HTTP delivery attempts.                                   |
+| `relay_deliveries_succeeded_total`  | counter   | Jobs delivered with a 2xx response.                       |
+| `relay_delivery_retries_total`      | counter   | Failed attempts scheduled for retry.                      |
+| `relay_dead_lettered_total`         | counter   | Jobs moved to the dead-letter store.                      |
+| `relay_replayed_total`              | counter   | Dead jobs moved back to pending.                          |
+| `relay_events_unrouted_total`       | counter   | Events that no target accepted by its routing rules.      |
+| `relay_recovered_on_start`          | gauge     | Pending jobs loaded from disk at start.                   |
+| `relay_queue_pending`               | gauge     | Jobs waiting for delivery.                                |
+| `relay_queue_dead`                  | gauge     | Jobs in the dead-letter store.                            |
+| `relay_seen_pruned_total`           | counter   | Seen markers removed because they were older than the seen TTL. |
+| `relay_jobs_unknown_target`         | gauge     | Pending jobs whose target is not configured.              |
+| `relay_breaker_state`               | gauge     | Per target with a breaker: 0 closed, 1 open, 2 half-open. |
+| `relay_breaker_opens_total`         | counter   | Per target with a breaker: times the breaker opened.      |
+| `relay_delivery_latency_seconds`    | histogram | Per target: duration of delivery attempts.                |
+
+Demo part 5 leaves out `relay_seen_pruned_total` and `relay_jobs_unknown_target`, so its output stays the
+same. The demo does not set a TTL or rename a target, so these two metrics would print only 0.
+
 ## Design notes
 
 - **One file per job.** An event becomes one job per target. A job is a JSON file, and its directory
@@ -323,7 +431,7 @@ These lines come from the demo output above (the other buckets are left out).
   synced, then renamed, so a crash never leaves a half-written job. Temp files left by a crash are
   removed at start.
 - **Deduplication.** The event ID is a SHA-256 of the idempotency key. A marker in `seen/` records each
-  accepted key, so duplicates are dropped even after a restart.
+  accepted key, so duplicates are dropped even after a restart. With `-seen-ttl`, old markers expire.
 - **At-least-once delivery.** If the relay crashes after a target accepts a job but before the file is
   deleted, the job goes out again after restart. Targets must use the `Idempotency-Key` header to drop
   repeats. The fake receiver shows this.
@@ -356,15 +464,14 @@ internal/flaky/   fake receiver that fails on purpose and can check signatures
 - One file per job suits thousands of queued jobs, not millions. The scheduler scans the in-memory index
   on each tick.
 - No ordering guarantee between events. Retries can deliver a later event first.
-- No authentication on the HTTP API, including `/admin/*`, which shows payloads. Put it behind a gateway or
-  bind it to localhost.
-- The `seen/` markers grow without limit. There is no expiry yet.
-- Targets are read at start. A change needs a restart. A changed target name makes old jobs for that name
-  fail to the dead-letter store.
+- Authentication is one shared bearer token per role (admin, ingest). There are no users, scopes or token
+  rotation without a restart, and the relay has no TLS of its own.
+- Targets are read at start. A change needs a restart. A changed target name still makes old jobs for that
+  name fail to the dead-letter store; the relay now warns about them at start.
 - Breaker, bucket and in-flight state are in memory. A restart resets them.
 - Limits apply per relay process, not across several relays.
 - `/admin/events` reads the dead-letter directory from disk on each call. It suits thousands of jobs.
-- Secrets in the config file are plain text. There is no environment variable or secret store support.
+- Secrets come from the config file or from environment variables. There is no secret store support.
 - Routing looks at the top-level `event_type` string only.
 
 ## License

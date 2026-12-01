@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,17 +24,43 @@ const maxBody = 1 << 20
 //	GET  /admin/targets      show target settings and circuit breaker state
 //	GET  /metrics            Prometheus text format
 //	GET  /healthz            200 when running, 503 while shutting down
+//
+// With Config.IngestToken set, POST /events needs "Authorization: Bearer
+// <token>". With Config.AdminToken set, /dead, /dead/replay and /admin/*
+// need the admin token. /metrics and /healthz stay open.
 func (r *Relay) Handler() http.Handler {
+	ingest := func(h http.HandlerFunc) http.HandlerFunc { return requireToken(r.cfg.IngestToken, h) }
+	admin := func(h http.HandlerFunc) http.HandlerFunc { return requireToken(r.cfg.AdminToken, h) }
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /events", r.handleEvent)
-	mux.HandleFunc("GET /dead", r.handleDead)
-	mux.HandleFunc("POST /dead/replay", r.handleReplay)
-	mux.HandleFunc("GET /admin/events", r.handleAdminList)
-	mux.HandleFunc("GET /admin/events/{id}", r.handleAdminGet)
-	mux.HandleFunc("GET /admin/targets", r.handleAdminTargets)
+	mux.HandleFunc("POST /events", ingest(r.handleEvent))
+	mux.HandleFunc("GET /dead", admin(r.handleDead))
+	mux.HandleFunc("POST /dead/replay", admin(r.handleReplay))
+	mux.HandleFunc("GET /admin/events", admin(r.handleAdminList))
+	mux.HandleFunc("GET /admin/events/{id}", admin(r.handleAdminGet))
+	mux.HandleFunc("GET /admin/targets", admin(r.handleAdminTargets))
 	mux.HandleFunc("GET /metrics", r.handleMetrics)
 	mux.HandleFunc("GET /healthz", r.handleHealth)
 	return mux
+}
+
+// requireToken wraps h so that it runs only with "Authorization: Bearer
+// <token>". An empty token leaves h open. Both sides are hashed first, so
+// the compare takes the same time for any length.
+func requireToken(token string, h http.HandlerFunc) http.HandlerFunc {
+	if token == "" {
+		return h
+	}
+	want := sha256.Sum256([]byte(token))
+	return func(w http.ResponseWriter, req *http.Request) {
+		scheme, got, _ := strings.Cut(req.Header.Get("Authorization"), " ")
+		sum := sha256.Sum256([]byte(got))
+		if !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(sum[:], want[:]) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		h(w, req)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -184,6 +212,8 @@ func (r *Relay) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		{"relay_recovered_on_start", "gauge", "Pending jobs loaded from disk at start.", s.Recovered},
 		{"relay_queue_pending", "gauge", "Jobs waiting for delivery.", int64(s.Pending)},
 		{"relay_queue_dead", "gauge", "Jobs in the dead-letter store.", int64(s.Dead)},
+		{"relay_seen_pruned_total", "counter", "Seen markers removed because they were older than the seen TTL.", s.SeenPruned},
+		{"relay_jobs_unknown_target", "gauge", "Pending jobs whose target is not configured.", int64(s.UnknownTarget)},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", m.name, m.help, m.name, m.kind, m.name, m.v)
 	}

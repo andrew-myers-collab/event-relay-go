@@ -40,6 +40,9 @@ type Target struct {
 
 	// Secret turns on HMAC-SHA256 signing. See package sign.
 	Secret string `json:"secret,omitempty"`
+	// SecretEnv names an environment variable that holds the secret.
+	// LoadTargets reads it into Secret. Set Secret or SecretEnv, not both.
+	SecretEnv string `json:"secret_env,omitempty"`
 	// EventTypes limits which events go to this target: "a.b", "a.*" or "*".
 	// Empty means every event.
 	EventTypes []string `json:"event_types,omitempty"`
@@ -100,18 +103,32 @@ type Config struct {
 	Client       *http.Client
 	Logger       *log.Logger    // nil means no log
 	Jitter       func() float64 // returns [0,1); nil means math/rand
+
+	// SeenTTL is how long a seen marker is kept. 0 means forever. An
+	// expired key is accepted again as a new event.
+	SeenTTL time.Duration
+	// AdminToken guards /admin/*, /dead and /dead/replay. Empty means open.
+	AdminToken string
+	// IngestToken guards POST /events. Empty means open.
+	IngestToken string
 }
+
+// seenPruneEvery is the time between two prunes of the seen markers.
+const seenPruneEvery = time.Hour
 
 // Stats is a point-in-time copy of the relay counters.
 type Stats struct {
 	Received, Duplicates, Delivered, Attempts, Retries int64
 	DeadLettered, Replayed, Recovered, Unrouted        int64
 	Pending, Dead                                      int
+	SeenPruned                                         int64
+	UnknownTarget                                      int // pending jobs whose target is not configured
 }
 
 type counters struct {
 	received, duplicates, delivered, attempts, retries atomic.Int64
 	deadLettered, replayed, recovered, unrouted        atomic.Int64
+	seenPruned                                         atomic.Int64
 }
 
 // Relay is the queue plus its delivery workers.
@@ -136,6 +153,8 @@ type Relay struct {
 	ctx      context.Context // cancel aborts in-flight requests
 	cancel   context.CancelFunc
 	m        counters
+
+	lastPrune time.Time // set in New, then used only by the scheduler
 }
 
 // New opens the store and loads jobs that were pending before a restart.
@@ -145,6 +164,9 @@ func New(cfg Config) (*Relay, error) {
 	}
 	if len(cfg.Targets) == 0 {
 		return nil, errors.New("at least one target is required")
+	}
+	if cfg.SeenTTL < 0 {
+		return nil, errors.New("SeenTTL must not be negative")
 	}
 	setDefault(&cfg.Workers, 4)
 	setDefault(&cfg.MaxAttempts, 8)
@@ -220,7 +242,52 @@ func New(cfg Config) (*Relay, error) {
 	}
 	r.deadCount = len(dead)
 	r.ctx, r.cancel = context.WithCancel(context.Background())
+
+	orphans := r.OrphanTargets()
+	var unknown []string
+	for name := range orphans {
+		unknown = append(unknown, name)
+	}
+	sort.Strings(unknown)
+	for _, name := range unknown {
+		r.logf("WARNING   %d pending job(s) for target %q, which is not configured; they will go to the dead-letter store",
+			orphans[name], name)
+	}
+	if cfg.SeenTTL > 0 {
+		r.pruneSeen(time.Now())
+	}
 	return r, nil
+}
+
+// OrphanTargets returns, for each target name that is not configured, the
+// number of pending jobs for it. Such jobs come from an earlier run with a
+// different config. They go to the dead-letter store when they are due.
+func (r *Relay) OrphanTargets() map[string]int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]int{}
+	for _, j := range r.pending {
+		if _, ok := r.targets[j.Target]; !ok {
+			out[j.Target]++
+		}
+	}
+	return out
+}
+
+// pruneSeen removes the seen markers older than SeenTTL. It holds ingestMu,
+// so a prune cannot run between the seen check and the write of an ingest.
+func (r *Relay) pruneSeen(now time.Time) {
+	r.lastPrune = now
+	r.ingestMu.Lock()
+	n, err := r.store.PruneSeen(now.Add(-r.cfg.SeenTTL))
+	r.ingestMu.Unlock()
+	r.m.seenPruned.Add(int64(n))
+	if err != nil {
+		r.logf("cannot prune seen markers: %v", err)
+	}
+	if n > 0 {
+		r.logf("pruned %d seen marker(s) older than %v", n, r.cfg.SeenTTL)
+	}
 }
 
 func setDefault[T comparable](v *T, d T) {
@@ -369,6 +436,9 @@ func (r *Relay) schedule() {
 			return
 		case <-tick.C:
 		case <-r.wake:
+		}
+		if r.cfg.SeenTTL > 0 && time.Since(r.lastPrune) >= seenPruneEvery {
+			r.pruneSeen(time.Now())
 		}
 		due := r.due()
 		for i, j := range due {
@@ -569,7 +639,12 @@ func (r *Relay) Replay(ids []string) (int, error) {
 // Snapshot returns the current counters and queue sizes.
 func (r *Relay) Snapshot() Stats {
 	r.mu.Lock()
-	pending, dead := len(r.pending), r.deadCount
+	pending, dead, unknown := len(r.pending), r.deadCount, 0
+	for _, j := range r.pending {
+		if _, ok := r.targets[j.Target]; !ok {
+			unknown++
+		}
+	}
 	r.mu.Unlock()
 	return Stats{
 		Received: r.m.received.Load(), Duplicates: r.m.duplicates.Load(),
@@ -577,5 +652,6 @@ func (r *Relay) Snapshot() Stats {
 		Retries: r.m.retries.Load(), DeadLettered: r.m.deadLettered.Load(),
 		Replayed: r.m.replayed.Load(), Recovered: r.m.recovered.Load(),
 		Unrouted: r.m.unrouted.Load(), Pending: pending, Dead: dead,
+		SeenPruned: r.m.seenPruned.Load(), UnknownTarget: unknown,
 	}
 }
