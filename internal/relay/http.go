@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const maxBody = 1 << 20
@@ -19,6 +20,8 @@ const maxBody = 1 << 20
 //	POST /events             store an event (key from Idempotency-Key header or "event_id")
 //	GET  /dead               list dead-letter jobs
 //	POST /dead/replay        replay {"ids":[...]} or all dead jobs when the body is empty
+//	DELETE /dead/{id}        delete one dead job
+//	POST /dead/purge         delete dead jobs older than {"older_than":"72h"}
 //	GET  /admin/events       list pending and dead jobs (?state=pending|dead|all&target=&limit=)
 //	GET  /admin/events/{id}  show one job, or all jobs of one event, with payloads
 //	GET  /admin/targets      show target settings and circuit breaker state
@@ -26,8 +29,8 @@ const maxBody = 1 << 20
 //	GET  /healthz            200 when running, 503 while shutting down
 //
 // With Config.IngestToken set, POST /events needs "Authorization: Bearer
-// <token>". With Config.AdminToken set, /dead, /dead/replay and /admin/*
-// need the admin token. /metrics and /healthz stay open.
+// <token>". With Config.AdminToken set, /dead, /dead/* and /admin/* need
+// the admin token. /metrics and /healthz stay open.
 func (r *Relay) Handler() http.Handler {
 	ingest := func(h http.HandlerFunc) http.HandlerFunc { return requireToken(r.cfg.IngestToken, h) }
 	admin := func(h http.HandlerFunc) http.HandlerFunc { return requireToken(r.cfg.AdminToken, h) }
@@ -35,6 +38,8 @@ func (r *Relay) Handler() http.Handler {
 	mux.HandleFunc("POST /events", ingest(r.handleEvent))
 	mux.HandleFunc("GET /dead", admin(r.handleDead))
 	mux.HandleFunc("POST /dead/replay", admin(r.handleReplay))
+	mux.HandleFunc("DELETE /dead/{id}", admin(r.handleDeleteDead))
+	mux.HandleFunc("POST /dead/purge", admin(r.handlePurge))
 	mux.HandleFunc("GET /admin/events", admin(r.handleAdminList))
 	mux.HandleFunc("GET /admin/events/{id}", admin(r.handleAdminGet))
 	mux.HandleFunc("GET /admin/targets", admin(r.handleAdminTargets))
@@ -185,6 +190,37 @@ func (r *Relay) handleReplay(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int{"replayed": n})
 }
 
+func (r *Relay) handleDeleteDead(w http.ResponseWriter, req *http.Request) {
+	ok, err := r.DeleteDead(req.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no dead job with this ID"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"deleted": 1})
+}
+
+func (r *Relay) handlePurge(w http.ResponseWriter, req *http.Request) {
+	var in struct {
+		OlderThan *Duration `json:"older_than"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil || in.OlderThan == nil || *in.OlderThan < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `body must be {"older_than":"72h"}`})
+		return
+	}
+	n, err := r.PurgeDead(time.Duration(*in.OlderThan))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"deleted": n})
+}
+
 func (r *Relay) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	s := r.Snapshot()
 	status, code := "ok", http.StatusOK
@@ -214,6 +250,7 @@ func (r *Relay) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		{"relay_queue_dead", "gauge", "Jobs in the dead-letter store.", int64(s.Dead)},
 		{"relay_seen_pruned_total", "counter", "Seen markers removed because they were older than the seen TTL.", s.SeenPruned},
 		{"relay_jobs_unknown_target", "gauge", "Pending jobs whose target is not configured.", int64(s.UnknownTarget)},
+		{"relay_dead_purged_total", "counter", "Dead jobs deleted by DELETE /dead/{id} or POST /dead/purge.", s.DeadPurged},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", m.name, m.help, m.name, m.kind, m.name, m.v)
 	}

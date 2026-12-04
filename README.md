@@ -191,6 +191,10 @@ Then a second relay runs with four targets that come from `cmd/demo/demo_targets
 11. Lists the dead jobs (one SKU is rejected) and the target status.
 12. Prints the latency histogram for `wms` and the breaker lines from `/metrics`, then checks that every
     receiver counted the expected unique deliveries and that every signature was valid.
+13. Deletes one dead job with `DELETE /dead/{id}`, purges the other with `POST /dead/purge`
+    (`{"older_than":"0s"}`), prints `relay_dead_purged_total`, and checks that the dead-letter store is
+    empty. This part is new. Its output is not in the sample above yet, because the sample comes from a CI
+    run and this part has not had one.
 
 ## HTTP API
 
@@ -199,6 +203,8 @@ Then a second relay runs with four targets that come from `cmd/demo/demo_targets
 | `POST /events`              | ingest | Store a JSON object. Key from `Idempotency-Key` header or `event_id`. 202 = new, 200 = duplicate. `targets` in the answer is the number of targets that take the event. |
 | `GET /dead`                 | admin  | List dead-letter jobs with their last error.                            |
 | `POST /dead/replay`         | admin  | Move dead jobs back to the queue. Body `{"ids":[...]}` or empty for all. |
+| `DELETE /dead/{id}`         | admin  | Delete one dead job. Answers `{"deleted":1}`, or 404 when no dead job has this ID. |
+| `POST /dead/purge`          | admin  | Delete dead jobs older than a duration. Body `{"older_than":"72h"}`. Answers `{"deleted":N}`. |
 | `GET /admin/events`         | admin  | List pending and dead jobs. Query: `state=pending\|dead\|all`, `target=`, `limit=`. |
 | `GET /admin/events/{id}`    | admin  | Show one job, or all jobs of one event, with payloads.                  |
 | `GET /admin/targets`        | admin  | Show each target's settings, in-flight count and circuit breaker state. |
@@ -229,11 +235,16 @@ An unknown field is an error, so a typo cannot turn a limit off.
       "rate_per_sec": 10,
       "burst": 5,
       "breaker_failures": 5,
-      "breaker_cooldown": "30s"
+      "breaker_cooldown": "30s",
+      "timeout": "5s",
+      "max_attempts": 4
     }
   ]
 }
 ```
+
+The file can also set `"event_type_field"` at the top level, next to `"targets"` (see
+[Routing on a nested field](#routing-on-a-nested-field)). A file with `"targets"` only loads as before.
 
 | Field              | Meaning                                                                      |
 |--------------------|------------------------------------------------------------------------------|
@@ -245,6 +256,9 @@ An unknown field is an error, so a typo cannot turn a limit off.
 | `burst`            | Token bucket size. Default is `rate_per_sec` rounded up. Needs `rate_per_sec`. |
 | `breaker_failures` | Failures in a row that open the circuit breaker. 0 = no breaker.             |
 | `breaker_cooldown` | Time the breaker stays open, as a string such as `"30s"`. Default 30s.        |
+| `timeout`          | Request timeout for this target, as a string such as `"5s"`. 0 = the `-timeout` value. |
+| `max_attempts`     | Attempts before dead letter for this target. 0 = the `-max-attempts` value.  |
+| `event_type_field` | Top level, not per target. Dotted path of the event type, such as `"meta.type"`. Default `event_type`. |
 
 A `secret` sits in the file as plain text. To keep it out of the file, use `secret_env` (next section).
 
@@ -279,11 +293,12 @@ still uses `secret`, so the demo runs with no setup.
 | `-timeout`                  | 10s     | Per-request timeout.                                                 |
 | `-grace`                    | 15s     | Shutdown grace period.                                               |
 | `-seen-ttl`                 | 0       | Remove `seen/` markers older than this, such as `168h`. 0 = keep forever. |
-| `-admin-token`              | empty   | Bearer token for `/admin/*`, `/dead`, `/dead/replay`. Env `RELAY_ADMIN_TOKEN` when the flag is empty. |
+| `-admin-token`              | empty   | Bearer token for `/admin/*`, `/dead` and `/dead/*`. Env `RELAY_ADMIN_TOKEN` when the flag is empty. |
 | `-ingest-token`             | empty   | Bearer token for `POST /events`. Env `RELAY_INGEST_TOKEN` when the flag is empty. |
 
-In Go, the same settings are fields of `relay.Config`: `SeenTTL`, `AdminToken` and `IngestToken` are new,
-and their zero values keep the old behavior.
+In Go, the same settings are fields of `relay.Config`: `SeenTTL`, `AdminToken`, `IngestToken` and
+`EventTypeField` are new, and their zero values keep the old behavior. `relay.LoadConfig` reads a config
+file with its top-level settings; `relay.LoadTargets` still returns the targets only.
 
 ## Bearer tokens
 
@@ -296,7 +311,8 @@ curl -X POST localhost:8080/events -H "Authorization: Bearer $RELAY_INGEST_TOKEN
 ```
 
 A missing or wrong token gets HTTP 401, the header `WWW-Authenticate: Bearer` and the body
-`{"error":"unauthorized"}`. The admin token guards `/admin/*`, `/dead` and `/dead/replay`. The ingest token
+`{"error":"unauthorized"}`. The admin token guards `/admin/*`, `/dead` and `/dead/*` (replay, delete and
+purge). The ingest token
 guards `POST /events`. One token does not open the paths of the other. `/healthz` and `/metrics` stay open,
 so health checks and scrapers need no token. The compare uses `crypto/subtle.ConstantTimeCompare` on
 SHA-256 sums of both values, so its time does not depend on the token. Prefer the environment variables to
@@ -335,6 +351,52 @@ not `shipment`), or `*`. A target without rules takes every event, including eve
 The relay writes one job per matching target. An event that no target takes is marked as seen, so a resend
 is a duplicate, and `relay_events_unrouted_total` counts it. Routing happens when the event arrives. A
 change to the rules does not move jobs that are already queued.
+
+## Routing on a nested field
+
+By default the relay reads the top-level `event_type`. To route on a field inside the event, set
+`event_type_field` at the top of the config file (`Config.EventTypeField` in Go):
+
+```json
+{"event_type_field": "meta.type", "targets": [{"name": "wms", "url": "https://wms.example.test/events", "event_types": ["shipment.*"]}]}
+```
+
+The relay walks the dotted path through JSON objects. With `meta.type`, the event
+`{"meta":{"type":"shipment.created"}}` has the type `shipment.created`. The value must be a string. A
+missing key, a step that is not an object, or a value that is not a string gives the event no type, so
+only targets without rules (or with `*`) take it. With a nested field set, the top-level `event_type` is
+not read. An empty path part, such as `meta..type`, is a config error. The default path keeps the old
+behavior exactly.
+
+## Retry-After
+
+When a target answers 429 or 503 with a `Retry-After` header, the next attempt waits for the larger of
+the backoff and that value, capped by `-max-backoff`. Only whole seconds are read, such as
+`Retry-After: 30`. A date form, a negative or fractional number, or text is ignored, and the backoff
+applies. A `Retry-After` on other status codes is ignored. The cap means a target cannot hold a job for
+longer than `-max-backoff` per attempt.
+
+## Per-target timeout and attempts
+
+A target can set `"timeout": "5s"` and `"max_attempts": 4` in the config file. The request to that
+target uses its timeout, and its jobs go to the dead-letter store after its number of failed attempts.
+0 or no field means the global `-timeout` and `-max-attempts`. A negative value is a config error.
+`/admin/targets` shows the values in use for each target as `timeout` and `max_attempts`, after the
+global defaults.
+
+## Dead-letter purge
+
+```sh
+curl -X DELETE localhost:8080/dead/<job id>                         # {"deleted":1}
+curl -X POST localhost:8080/dead/purge -d '{"older_than":"72h"}'    # {"deleted":N}
+```
+
+Both delete jobs from `dead/` only. Pending jobs are never touched. `DELETE /dead/{id}` takes a job ID
+(`<event id>__<target>`) and answers 404 when no dead job has it. `POST /dead/purge` deletes the dead
+jobs whose `created_at` is more than `older_than` in the past; `"0s"` deletes all of them. A missing,
+negative or badly formed `older_than`, or an unknown field, gets 400. Both need the admin token when it
+is set. `relay_dead_purged_total` counts the deleted jobs. A deleted job cannot be replayed, and its
+seen marker stays, so a resend of the same key is still a duplicate.
 
 ## Request signatures
 
@@ -417,12 +479,14 @@ These lines come from the demo output above (the other buckets are left out).
 | `relay_queue_dead`                  | gauge     | Jobs in the dead-letter store.                            |
 | `relay_seen_pruned_total`           | counter   | Seen markers removed because they were older than the seen TTL. |
 | `relay_jobs_unknown_target`         | gauge     | Pending jobs whose target is not configured.              |
+| `relay_dead_purged_total`           | counter   | Dead jobs deleted by `DELETE /dead/{id}` or `POST /dead/purge`. |
 | `relay_breaker_state`               | gauge     | Per target with a breaker: 0 closed, 1 open, 2 half-open. |
 | `relay_breaker_opens_total`         | counter   | Per target with a breaker: times the breaker opened.      |
 | `relay_delivery_latency_seconds`    | histogram | Per target: duration of delivery attempts.                |
 
-Demo part 5 leaves out `relay_seen_pruned_total` and `relay_jobs_unknown_target`, so its output stays the
-same. The demo does not set a TTL or rename a target, so these two metrics would print only 0.
+Demo part 5 leaves out `relay_seen_pruned_total`, `relay_jobs_unknown_target` and
+`relay_dead_purged_total`, so its output stays the same. The demo does not set a TTL or rename a target, so
+the first two would print only 0. Part 13 prints `relay_dead_purged_total` after it purges the dead jobs.
 
 ## Design notes
 
@@ -437,7 +501,8 @@ same. The demo does not set a TTL or rename a target, so these two metrics would
   repeats. The fake receiver shows this.
 - **Retries.** 2xx = done. 408, 429, 5xx and network errors = retry. Other 4xx = dead letter at once,
   because a retry cannot help. Delay = `base * 2^(attempt-1)`, capped, with "equal jitter" (half fixed,
-  half random). After `max-attempts` failures the job goes to `dead/`.
+  half random). A `Retry-After` in seconds on 429 or 503 can make the delay longer, up to the cap. After
+  `max-attempts` failures (or the target's `max_attempts`) the job goes to `dead/`.
 - **Graceful shutdown.** On SIGINT/SIGTERM the HTTP server stops intake, then the workers finish open
   deliveries. If the grace period ends first, open requests are aborted and their jobs stay in
   `pending/` without an attempt counted.
@@ -472,7 +537,6 @@ internal/flaky/   fake receiver that fails on purpose and can check signatures
 - Limits apply per relay process, not across several relays.
 - `/admin/events` reads the dead-letter directory from disk on each call. It suits thousands of jobs.
 - Secrets come from the config file or from environment variables. There is no secret store support.
-- Routing looks at the top-level `event_type` string only.
 
 ## License
 

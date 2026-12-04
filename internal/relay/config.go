@@ -42,35 +42,56 @@ var eventPattern = regexp.MustCompile(`^(\*|[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*(\.
 //
 //	{"targets": [{"name": "wms", "url": "http://host/in", "secret": "...",
 //	  "event_types": ["shipment.*"], "max_concurrent": 2, "rate_per_sec": 10,
-//	  "burst": 5, "breaker_failures": 5, "breaker_cooldown": "30s"}]}
+//	  "burst": 5, "breaker_failures": 5, "breaker_cooldown": "30s",
+//	  "timeout": "5s", "max_attempts": 4}]}
 //
 // Only name and url are required. An unknown field is an error, so a typo
 // does not turn a limit off by accident. New checks the values. A target
 // can set "secret_env": "NAME" in place of "secret" to read the secret from
 // an environment variable.
 func LoadTargets(path string) ([]Target, error) {
-	f, err := os.Open(path)
+	file, err := LoadConfig(path)
 	if err != nil {
 		return nil, err
+	}
+	return file.Targets, nil
+}
+
+// FileConfig is the content of a config file.
+type FileConfig struct {
+	// EventTypeField is the dotted path of the event type, such as
+	// "meta.type". Empty means "event_type". It goes to Config.EventTypeField.
+	EventTypeField string   `json:"event_type_field,omitempty"`
+	Targets        []Target `json:"targets"`
+}
+
+// LoadConfig reads a config file like LoadTargets does, and also returns
+// the global settings:
+//
+//	{"event_type_field": "meta.type", "targets": [...]}
+//
+// A file with only "targets" still loads.
+func LoadConfig(path string) (FileConfig, error) {
+	var file FileConfig
+	f, err := os.Open(path)
+	if err != nil {
+		return file, err
 	}
 	defer f.Close()
 	dec := json.NewDecoder(f)
 	dec.DisallowUnknownFields()
-	var file struct {
-		Targets []Target `json:"targets"`
-	}
 	if err := dec.Decode(&file); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return FileConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("%s: unexpected data after the JSON object", path)
+		return FileConfig{}, fmt.Errorf("%s: unexpected data after the JSON object", path)
 	}
 	for i := range file.Targets {
 		if err := resolveSecret(&file.Targets[i]); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return FileConfig{}, fmt.Errorf("%s: %w", path, err)
 		}
 	}
-	return file.Targets, nil
+	return file, nil
 }
 
 // resolveSecret reads the secret of a target from the variable that
@@ -108,6 +129,10 @@ func validateTarget(t Target) error {
 		return fmt.Errorf("target %s: breaker settings must not be negative", t.Name)
 	case t.BreakerCooldown > 0 && t.BreakerFailures == 0:
 		return fmt.Errorf("target %s: breaker_cooldown needs breaker_failures", t.Name)
+	case t.Timeout < 0:
+		return fmt.Errorf("target %s: timeout must not be negative", t.Name)
+	case t.MaxAttempts < 0:
+		return fmt.Errorf("target %s: max_attempts must not be negative", t.Name)
 	}
 	return nil
 }
@@ -137,4 +162,31 @@ func eventTypeOf(payload []byte) string {
 	}
 	json.Unmarshal(payload, &p) // a payload without a string type routes as ""
 	return p.EventType
+}
+
+// eventTypeAt returns the string at a dotted path such as "meta.type", or
+// "" when a step is not a JSON object, the key is missing, or the value is
+// not a string. The default path uses eventTypeOf, so its behavior does not
+// change.
+func eventTypeAt(payload []byte, path string) string {
+	if path == "" || path == defaultEventTypeField {
+		return eventTypeOf(payload)
+	}
+	cur := json.RawMessage(payload)
+	for _, key := range strings.Split(path, ".") {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(cur, &obj) != nil {
+			return ""
+		}
+		next, ok := obj[key]
+		if !ok {
+			return ""
+		}
+		cur = next
+	}
+	var s string
+	if json.Unmarshal(cur, &s) != nil {
+		return ""
+	}
+	return s
 }
