@@ -26,6 +26,8 @@ type TargetStatus struct {
 	InFlight      int      `json:"in_flight"`
 	Breaker       string   `json:"breaker"` // "off", "closed", "open" or "half-open"
 	BreakerOpens  int64    `json:"breaker_opens"`
+	Timeout       Duration `json:"timeout"`      // after the global default
+	MaxAttempts   int      `json:"max_attempts"` // after the global default
 }
 
 // Targets returns the status of every target, sorted by name.
@@ -39,6 +41,8 @@ func (r *Relay) Targets() []TargetStatus {
 			Name: ts.Name, URL: ts.URL, EventTypes: ts.EventTypes, Signed: ts.Secret != "",
 			MaxConcurrent: ts.MaxConcurrent, RatePerSec: ts.RatePerSec, Burst: ts.Burst,
 			InFlight: ts.active, Breaker: "off",
+			Timeout:     Duration(ts.timeout(r.cfg.Timeout)),
+			MaxAttempts: ts.maxAttempts(r.cfg.MaxAttempts),
 		}
 		if len(st.EventTypes) == 0 {
 			st.EventTypes = []string{"*"}

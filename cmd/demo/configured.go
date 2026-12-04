@@ -220,7 +220,45 @@ func runConfigured() error {
 		return fmt.Errorf("%d dead jobs, want 2 (the rejected SKU on wms and audit)", dead.Total)
 	}
 	fmt.Println("== OK: routing, signatures, limits, breaker and admin endpoints worked as expected")
+	return purgeDead(api.URL, r, dead.Events[0].ID)
+}
+
+// purgeDead is part 13. It deletes one dead job by ID, then purges the rest
+// by age. The relay is stopped, but the API still answers.
+func purgeDead(apiURL string, r *relay.Relay, firstID string) error {
+	fmt.Println("== 13. dead-letter purge: delete one dead job by ID, then purge the rest by age")
+	code, out, err := request(http.MethodDelete, apiURL+"/dead/"+firstID, "")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("DELETE /dead/%s -> %d %s\n", firstID, code, out)
+	body := `{"older_than":"0s"}`
+	code, out, err = request(http.MethodPost, apiURL+"/dead/purge", body)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("POST /dead/purge %s -> %d %s\n", body, code, out)
+	s := r.Snapshot()
+	fmt.Printf("relay_dead_purged_total %d\n", s.DeadPurged)
+	if s.Dead != 0 || s.DeadPurged != 2 {
+		return fmt.Errorf("after purge: %d dead jobs and %d purged, want 0 and 2", s.Dead, s.DeadPurged)
+	}
+	fmt.Println("== OK: the dead-letter store is empty")
 	return nil
+}
+
+func request(method, url, body string) (int, string, error) {
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		return 0, "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, strings.TrimSpace(string(b)), nil
 }
 
 func targetStatus(r *relay.Relay, name string) relay.TargetStatus {

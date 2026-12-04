@@ -18,8 +18,11 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +60,26 @@ type Target struct {
 	// it stays open (default 30s).
 	BreakerFailures int      `json:"breaker_failures,omitempty"`
 	BreakerCooldown Duration `json:"breaker_cooldown,omitempty"`
+	// Timeout and MaxAttempts replace Config.Timeout and Config.MaxAttempts
+	// for this target. 0 means the global value.
+	Timeout     Duration `json:"timeout,omitempty"`
+	MaxAttempts int      `json:"max_attempts,omitempty"`
+}
+
+// timeout returns the request timeout of the target.
+func (t *targetState) timeout(global time.Duration) time.Duration {
+	if t.Timeout > 0 {
+		return time.Duration(t.Timeout)
+	}
+	return global
+}
+
+// maxAttempts returns the attempts before dead letter for the target.
+func (t *targetState) maxAttempts(global int) int {
+	if t.MaxAttempts > 0 {
+		return t.MaxAttempts
+	}
+	return global
 }
 
 // targetState is a target plus its runtime state.
@@ -111,7 +134,17 @@ type Config struct {
 	AdminToken string
 	// IngestToken guards POST /events. Empty means open.
 	IngestToken string
+	// EventTypeField is the dotted path of the event type in a payload,
+	// such as "meta.type". Empty means "event_type".
+	EventTypeField string
 }
+
+// defaultEventTypeField is the routing field when the config sets none.
+const defaultEventTypeField = "event_type"
+
+// maxRetryAfter caps a Retry-After value before it becomes a Duration, so
+// a very large number cannot overflow.
+const maxRetryAfter = 24 * time.Hour
 
 // seenPruneEvery is the time between two prunes of the seen markers.
 const seenPruneEvery = time.Hour
@@ -123,12 +156,13 @@ type Stats struct {
 	Pending, Dead                                      int
 	SeenPruned                                         int64
 	UnknownTarget                                      int // pending jobs whose target is not configured
+	DeadPurged                                         int64
 }
 
 type counters struct {
 	received, duplicates, delivered, attempts, retries atomic.Int64
 	deadLettered, replayed, recovered, unrouted        atomic.Int64
-	seenPruned                                         atomic.Int64
+	seenPruned, deadPurged                             atomic.Int64
 }
 
 // Relay is the queue plus its delivery workers.
@@ -167,6 +201,12 @@ func New(cfg Config) (*Relay, error) {
 	}
 	if cfg.SeenTTL < 0 {
 		return nil, errors.New("SeenTTL must not be negative")
+	}
+	setDefault(&cfg.EventTypeField, defaultEventTypeField)
+	for _, part := range strings.Split(cfg.EventTypeField, ".") {
+		if part == "" {
+			return nil, fmt.Errorf("bad event_type_field %q (use a dotted path such as meta.type)", cfg.EventTypeField)
+		}
 	}
 	setDefault(&cfg.Workers, 4)
 	setDefault(&cfg.MaxAttempts, 8)
@@ -323,10 +363,30 @@ func Backoff(attempt int, base, max time.Duration, rnd float64) time.Duration {
 	return d/2 + time.Duration(rnd*float64(d/2))
 }
 
+// retryDelay returns the wait before the next attempt: the larger of the
+// backoff and the target's Retry-After value, capped at limit.
+func retryDelay(backoff, retryAfter, limit time.Duration) time.Duration {
+	return min(max(backoff, retryAfter), limit)
+}
+
+// parseRetryAfter reads a Retry-After header in whole seconds. It returns 0
+// for an empty, negative, fractional or date value, so the backoff applies.
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.Trim(v, "0123456789") != "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n > int64(maxRetryAfter/time.Second) {
+		return maxRetryAfter // only digits, so the error is an overflow
+	}
+	return time.Duration(n) * time.Second
+}
+
 // route returns the names of the targets that take this payload, by its
-// event_type and the routing rules of each target.
+// event type and the routing rules of each target.
 func (r *Relay) route(payload []byte) []string {
-	typ := eventTypeOf(payload)
+	typ := eventTypeAt(payload, r.cfg.EventTypeField)
 	var out []string
 	for _, name := range r.names {
 		if matchEvent(r.targets[name].EventTypes, typ) {
@@ -499,7 +559,7 @@ func (r *Relay) release(j *Job) {
 func (r *Relay) deliver(j *Job) {
 	ts := r.targets[j.Target] // nil for an unknown target
 	start := time.Now()
-	permanent, err := r.post(j)
+	permanent, retryAfter, err := r.post(j)
 	elapsed := time.Since(start)
 	aborted := err != nil && r.ctx.Err() != nil
 	if ts != nil && !aborted {
@@ -537,7 +597,11 @@ func (r *Relay) deliver(j *Job) {
 
 	j.Attempts++
 	j.LastError = err.Error()
-	if permanent || j.Attempts >= r.cfg.MaxAttempts {
+	maxAttempts := r.cfg.MaxAttempts
+	if ts != nil {
+		maxAttempts = ts.maxAttempts(maxAttempts)
+	}
+	if permanent || j.Attempts >= maxAttempts {
 		j.NextAttemptAt = time.Time{}
 		if e := r.store.MoveJob(j, statePending, stateDead); e != nil {
 			r.logf("cannot dead-letter job %s: %v", j.ID, e)
@@ -549,6 +613,7 @@ func (r *Relay) deliver(j *Job) {
 		return
 	}
 	wait := Backoff(j.Attempts, r.cfg.BaseBackoff, r.cfg.MaxBackoff, r.cfg.Jitter())
+	wait = retryDelay(wait, retryAfter, r.cfg.MaxBackoff)
 	j.NextAttemptAt = time.Now().Add(wait)
 	if e := r.store.SaveJob(statePending, j); e != nil {
 		r.logf("cannot save retry state for %s: %v", j.ID, e)
@@ -559,17 +624,18 @@ func (r *Relay) deliver(j *Job) {
 }
 
 // post sends the job once. permanent=true means a retry cannot help.
-func (r *Relay) post(j *Job) (permanent bool, err error) {
+// retryAfter is the Retry-After value of a 429 or 503 answer, or 0.
+func (r *Relay) post(j *Job) (permanent bool, retryAfter time.Duration, err error) {
 	r.m.attempts.Add(1)
 	ts, ok := r.targets[j.Target]
 	if !ok {
-		return true, fmt.Errorf("target %q is not configured", j.Target)
+		return true, 0, fmt.Errorf("target %q is not configured", j.Target)
 	}
-	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.Timeout)
+	ctx, cancel := context.WithTimeout(r.ctx, ts.timeout(r.cfg.Timeout))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL, bytes.NewReader(j.Payload))
 	if err != nil {
-		return true, err
+		return true, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", j.IdempotencyKey)
@@ -581,17 +647,21 @@ func (r *Relay) post(j *Job) (permanent bool, err error) {
 	}
 	resp, err := r.cfg.Client.Do(req)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	switch c := resp.StatusCode; {
+	c := resp.StatusCode
+	if c == http.StatusTooManyRequests || c == http.StatusServiceUnavailable {
+		retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+	}
+	switch {
 	case c >= 200 && c < 300:
-		return false, nil
+		return false, 0, nil
 	case c == http.StatusRequestTimeout || c == http.StatusTooManyRequests || c >= 500:
-		return false, fmt.Errorf("HTTP %d", c)
+		return false, retryAfter, fmt.Errorf("HTTP %d", c)
 	default:
-		return true, fmt.Errorf("HTTP %d (not retryable)", c)
+		return true, 0, fmt.Errorf("HTTP %d (not retryable)", c)
 	}
 }
 
@@ -636,6 +706,58 @@ func (r *Relay) Replay(ids []string) (int, error) {
 	return n, nil
 }
 
+// jobIDPattern matches the job IDs the relay writes (<event id>__<target>).
+// DeleteDead checks it, so an ID from a URL cannot leave the dead directory.
+var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
+
+// DeleteDead removes one job from the dead-letter store. It returns false
+// when no dead job has this ID.
+func (r *Relay) DeleteDead(id string) (bool, error) {
+	if !jobIDPattern.MatchString(id) {
+		return false, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, err := os.Stat(r.store.path(stateDead, id+".json")); err != nil {
+		return false, nil
+	}
+	if err := r.store.DeleteJob(stateDead, id); err != nil {
+		return false, err
+	}
+	r.deadCount--
+	r.m.deadPurged.Add(1)
+	return true, nil
+}
+
+// PurgeDead removes the dead jobs whose CreatedAt is more than olderThan in
+// the past, and returns how many it removed. Pending jobs are not touched.
+func (r *Relay) PurgeDead(olderThan time.Duration) (int, error) {
+	if olderThan < 0 {
+		return 0, errors.New("older_than must not be negative")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	jobs, err := r.store.LoadJobs(stateDead)
+	if err != nil {
+		return 0, err
+	}
+	cutoff := time.Now().Add(-olderThan)
+	n := 0
+	for _, j := range jobs {
+		if !j.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if err := r.store.DeleteJob(stateDead, j.ID); err != nil {
+			r.m.deadPurged.Add(int64(n))
+			return n, err
+		}
+		r.deadCount--
+		n++
+	}
+	r.m.deadPurged.Add(int64(n))
+	return n, nil
+}
+
 // Snapshot returns the current counters and queue sizes.
 func (r *Relay) Snapshot() Stats {
 	r.mu.Lock()
@@ -653,5 +775,6 @@ func (r *Relay) Snapshot() Stats {
 		Replayed: r.m.replayed.Load(), Recovered: r.m.recovered.Load(),
 		Unrouted: r.m.unrouted.Load(), Pending: pending, Dead: dead,
 		SeenPruned: r.m.seenPruned.Load(), UnknownTarget: unknown,
+		DeadPurged: r.m.deadPurged.Load(),
 	}
 }

@@ -114,7 +114,8 @@ func run(failRate float64, seed uint64) error {
 	resp.Body.Close()
 	for _, line := range strings.Split(string(m), "\n") {
 		// Part 5 keeps its original metric list; later metrics are left out.
-		if strings.HasPrefix(line, "relay_seen_pruned_total") || strings.HasPrefix(line, "relay_jobs_unknown_target") {
+		if strings.HasPrefix(line, "relay_seen_pruned_total") || strings.HasPrefix(line, "relay_jobs_unknown_target") ||
+			strings.HasPrefix(line, "relay_dead_purged_total") {
 			continue
 		}
 		if strings.HasPrefix(line, "relay_") && !strings.Contains(line, "_bucket") {
